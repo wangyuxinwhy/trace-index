@@ -2,6 +2,24 @@
 
 All notable public changes to Trace Index are documented here.
 
+## [0.7.0] - 2026-11-30
+
+### Added
+
+- Add explicit verified self-update (`trace-index update [--check] [--version <VERSION>] [--force] [--base-url <URL>]`) reusing published GitHub Releases archives and `.sha256` checksums (`PR #45`):
+  - Verifies HTTPS TLS 1.2+, strict SemVer 2.0.0 release identifiers, pure-Rust FIPS 180-4 SHA-256 digests, exact tar entry allowlist (`["LICENSE", "trace-index"]`) with non-following `symlink_metadata`, and extracted `--version` output before atomic same-directory replacement via `NamedTempFile::persist()`.
+  - Detects Cargo and Homebrew installations (including symlinked paths and Linuxbrew) and returns upgrade instructions instead of overwriting package-managed binaries unless `--force` is passed; never silently downgrades newer binaries.
+  - Emits actionable post-upgrade hints for active/installed `index watch` services and `trace-index docs get skill`.
+- Add Option B 24-hour cached passive update checks (`PR #45`): runs only on `index status` and `config check` (never on `query`, `schema`, `docs`, `record`, `asset`, `session`, or `index sync`), honors `TRACE_INDEX_NO_UPDATE_CHECK=1`, `CI`, and `update_check = false` in `config.toml`, exposes optional `data.update` JSON only when a newer release exists, and emits a 1-line stderr notice only when stderr is an interactive TTY.
+- Add `since` / `until` time-window filters and `include_runtime` (default `false`) to built-in `session-transcript`, plus unified `include_provenance` (default `false`) across `session-transcript`, `item-context`, and `search-items` (`PR #44`).
+- Upgrade the benchmark suite to Storage Format 5 (`scripts/bench.py` Dimensions 1–3 with peak RSS, SQLite `dbstat` breakdown, automated `EXPLAIN QUERY PLAN` regression assertions, and 13-case deterministic retrieval/snippet quality tests) and add `scripts/bench_agentax.py` (Dimension 4 synthetic multi-runtime AgentAX efficiency benchmark and blind-agent grading harness, `PR #43`).
+
+### Changed
+
+- Make built-in `recent-sessions` activity-window first (`PR #44`): adds `last_occurred_at`, sorts by `COALESCE(last_occurred_at, s.created_at) DESC, s.session_id DESC`, and filters `since` / `until` on `items.occurred_at` via covering-index `EXISTS`, fixing missed long-lived active sessions and runtimes without `sessions.created_at` (e.g. Antigravity).
+- Optimize `session-transcript` and `item-context` (`PR #44`): default `session-transcript` to the conversation spine (excluding `runtime.*` boilerplate, `agent.reasoning`, tools, and per-row repeated `runtime`/`native_id`/`record_ids` while retaining `session_id`), and materialize ordered rows before joining `blobs` (with `CROSS JOIN sessions` when `include_provenance=true`). Cuts noisy-session transcript tokens by **-72.3%**, full AgentAX workflow tokens by **-79.2%**, fallback SQL to **0**, and accelerates large-session `session-transcript:tools` by **4.53×** (1,381 ms → 305 ms on a 4.1 GiB index). Storage Format 5 is unchanged; existing Format 5 indexes need no reindexing.
+- Tighten root `--help` (`ROOT_AFTER_HELP`) via progressive disclosure (**-21.3%** estimated bootstrap tokens) while preserving all mandatory first-screen concepts and the complete 17-role Semantic vocabulary, and clarify user-template authoring (`query template show` / `--render`) with explicit user consent in `SKILL.md` and `docs/how-to/query-evidence.md` (`PR #44`).
+
 ## [0.6.1] - 2026-11-26
 
 ### Added
