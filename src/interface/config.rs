@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::ingest::source::is_trace_file;
+use crate::interface::update::UpdateNotice;
 
 const CONFIG_ENV: &str = "TRACE_INDEX_CONFIG";
 const DATABASE_ENV: &str = "TRACE_INDEX_DB";
@@ -37,6 +38,8 @@ struct FileConfig {
     database: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     metadata_database: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    update_check: Option<bool>,
     #[serde(default)]
     indexing: FileIndexingConfig,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -49,6 +52,7 @@ impl Default for FileConfig {
             schema_version: CONFIG_SCHEMA_VERSION,
             database: None,
             metadata_database: None,
+            update_check: None,
             indexing: FileIndexingConfig::default(),
             roots: Vec::new(),
         }
@@ -108,6 +112,12 @@ pub struct ResolvedUsize {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ResolvedBool {
+    pub value: bool,
+    pub origin: ConfigOrigin,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct EffectiveIndexingConfig {
     pub max_indexed_record_bytes: ResolvedUsize,
     pub max_published_text_bytes: ResolvedUsize,
@@ -126,6 +136,7 @@ pub struct EffectiveConfig {
     pub config_file: ConfigFileSelection,
     pub database: ResolvedPath,
     pub metadata_database: ResolvedPath,
+    pub update_check: ResolvedBool,
     pub indexing: EffectiveIndexingConfig,
     pub roots: Vec<EffectiveRootConfig>,
 }
@@ -163,6 +174,8 @@ pub struct ConfigCheckReport {
     pub configured_sync_ready: bool,
     pub config: EffectiveConfig,
     pub issues: Vec<ConfigCheckIssue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<UpdateNotice>,
 }
 
 #[derive(Debug)]
@@ -311,6 +324,17 @@ fn resolve_config(
         .collect::<Result<Vec<_>>>()?;
     validate_resolved_roots(&roots)?;
 
+    let update_check = match config.update_check {
+        Some(value) => ResolvedBool {
+            value,
+            origin: file_origin(),
+        },
+        None => ResolvedBool {
+            value: true,
+            origin: default_origin(),
+        },
+    };
+
     Ok(LoadedConfig {
         effective: EffectiveConfig {
             schema_version: config.schema_version,
@@ -321,6 +345,7 @@ fn resolve_config(
             },
             database,
             metadata_database,
+            update_check,
             indexing: EffectiveIndexingConfig {
                 max_indexed_record_bytes,
                 max_published_text_bytes,
@@ -390,6 +415,7 @@ pub(crate) fn initialize_selected(
         metadata_database: cli_metadata
             .map(|p| resolve_cli_path(p, &context))
             .transpose()?,
+        update_check: None,
         schema_version: CONFIG_SCHEMA_VERSION,
         database: cli_database
             .map(|path| resolve_cli_path(path, &context))
@@ -556,6 +582,7 @@ pub(crate) fn check_selected(
         configured_sync_ready,
         config: loaded.effective,
         issues,
+        update: None,
     })
 }
 

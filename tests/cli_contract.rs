@@ -14,8 +14,10 @@ fn trace_index() -> Command {
         .env_remove("TRACE_INDEX_CONFIG")
         .env_remove("TRACE_INDEX_DB")
         .env_remove("TRACE_INDEX_METADATA_DB")
+        .env("TRACE_INDEX_NO_UPDATE_CHECK", "1")
         .env("XDG_CONFIG_HOME", isolated.join("config"))
-        .env("XDG_DATA_HOME", isolated.join("data"));
+        .env("XDG_DATA_HOME", isolated.join("data"))
+        .env("XDG_CACHE_HOME", isolated.join("cache"));
     command
 }
 

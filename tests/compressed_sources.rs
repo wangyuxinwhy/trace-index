@@ -12,6 +12,8 @@ const SECOND: &str = "{\"timestamp\":\"2026-01-02T00:00:02Z\",\"type\":\"event_m
 
 fn invoke(root: &Path, arguments: &[&str], success: bool) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_trace-index"))
+        .env("TRACE_INDEX_NO_UPDATE_CHECK", "1")
+        .env("XDG_CACHE_HOME", root.join("cache"))
         .arg("--db")
         .arg(root.join("index.sqlite"))
         .arg("--metadata-db")

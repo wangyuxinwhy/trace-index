@@ -171,6 +171,21 @@ const INDEX_WATCH_UNINSTALL_AFTER_HELP: &str = r"Behavior:
 Example:
   trace-index index watch uninstall";
 
+const UPDATE_AFTER_HELP: &str = r"Behavior:
+  Checks GitHub Releases (or TRACE_INDEX_DIST_BASE_URL / --base-url) for a
+  newer trace-index version and, unless --check is passed, downloads the
+  platform archive, verifies its SHA-256 digest, archive contents, and
+  --version output, then atomically replaces the current executable.
+  Detects Cargo/Homebrew installs and reports package-manager upgrade
+  instructions unless --force is passed. Updates the 24h local cache used
+  by passive update hints on `index status` and `config check` (disable passive
+  checks with TRACE_INDEX_NO_UPDATE_CHECK=1 or `update_check = false`).
+
+Examples:
+  trace-index update --check
+  trace-index update
+  trace-index update --version 0.7.0";
+
 const DOCS_AFTER_HELP: &str = r"Behavior:
   Reads documentation bundled with this binary without loading configuration or
   opening the database. The global --config and --db selectors are accepted for
@@ -383,6 +398,33 @@ enum Command {
         #[command(subcommand)]
         command: AssetCommand,
     },
+
+    /// Check for updates or self-update the trace-index binary from published releases.
+    #[command(after_help = UPDATE_AFTER_HELP)]
+    Update(UpdateArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct UpdateArgs {
+    /// Only check for a newer release without downloading or replacing the binary.
+    #[arg(long)]
+    pub(crate) check: bool,
+
+    /// Install a specific release version instead of the latest published release.
+    #[arg(long, value_name = "VERSION")]
+    pub(crate) version: Option<String>,
+
+    /// Replace the executable even if already on the target version or installed via Cargo/Homebrew.
+    #[arg(long)]
+    pub(crate) force: bool,
+
+    /// Override the GitHub Releases base URL (defaults to published releases or `TRACE_INDEX_DIST_BASE_URL`).
+    #[arg(long, value_name = "URL")]
+    pub(crate) base_url: Option<String>,
+
+    /// Permit plain HTTP for --base-url (intended only for local testing).
+    #[arg(long)]
+    pub(crate) allow_http: bool,
 }
 
 #[derive(Debug, Subcommand)]

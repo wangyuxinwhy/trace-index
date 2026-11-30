@@ -1,0 +1,501 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::Command;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use std::thread;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tempfile::tempdir;
+
+fn current_target() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "aarch64-apple-darwin",
+        ("macos", "x86_64") => "x86_64-apple-darwin",
+        ("linux", "x86_64") => "x86_64-unknown-linux-musl",
+        (os, arch) => panic!("unsupported test platform {os}/{arch}"),
+    }
+}
+
+struct MockReleaseServer {
+    base_url: String,
+    hits: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl MockReleaseServer {
+    fn start(routes: HashMap<String, Vec<u8>>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test server");
+        listener
+            .set_nonblocking(true)
+            .expect("set_nonblocking on listener");
+        let addr = listener.local_addr().expect("local addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits_bg = Arc::clone(&hits);
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        hits_bg.fetch_add(1, Ordering::Relaxed);
+                        if let Some(body) = routes.get(path) {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes());
+                            let _ = stream.write_all(body);
+                        } else {
+                            let _ = stream.write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+                            );
+                        }
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            base_url: format!("http://{addr}/releases"),
+            hits,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for MockReleaseServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn sha256_file_cmd(path: &Path) -> String {
+    let out = if cfg!(target_os = "macos") {
+        Command::new("shasum")
+            .args(["-a", "256"])
+            .arg(path)
+            .output()
+            .expect("shasum")
+    } else {
+        Command::new("sha256sum")
+            .arg(path)
+            .output()
+            .expect("sha256sum")
+    };
+    assert!(out.status.success());
+    String::from_utf8(out.stdout)
+        .expect("utf8")
+        .split_whitespace()
+        .next()
+        .expect("digest")
+        .to_ascii_lowercase()
+}
+
+fn build_mock_archive(dir: &Path, version: &str, target: &str) -> (String, Vec<u8>, String) {
+    let stage = dir.join(format!("stage-{version}"));
+    fs::create_dir_all(&stage).expect("mkdir stage");
+    fs::write(stage.join("LICENSE"), "MIT\n").expect("write LICENSE");
+    let fake_bin = stage.join("trace-index");
+    fs::write(
+        &fake_bin,
+        format!("#!/bin/sh\necho 'trace-index {version}'\n"),
+    )
+    .expect("write fake bin");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    let archive_name = format!("trace-index-v{version}-{target}.tar.gz");
+    let archive_path = dir.join(&archive_name);
+    let tar = Command::new("tar")
+        .arg("-czf")
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(&stage)
+        .arg("LICENSE")
+        .arg("trace-index")
+        .output()
+        .expect("tar -czf");
+    assert!(
+        tar.status.success(),
+        "tar failed: {}",
+        String::from_utf8_lossy(&tar.stderr)
+    );
+    let bytes = fs::read(&archive_path).expect("read archive");
+    let digest = sha256_file_cmd(&archive_path);
+    (archive_name, bytes, digest)
+}
+
+fn seed_tiny_index(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    let db_path = dir.join("index.sqlite");
+    let trace_path = dir.join("trace.jsonl");
+    let config_enabled = dir.join("config-enabled.toml");
+    let config_disabled = dir.join("config-disabled.toml");
+    fs::write(&config_enabled, "schema_version = 1\n").expect("write enabled config");
+    fs::write(
+        &config_disabled,
+        "schema_version = 1\nupdate_check = false\n",
+    )
+    .expect("write disabled config");
+
+    let lines = [
+        json!({"type":"session_meta","payload":{"id":"upd-sess","cwd":"/tmp"}}),
+        json!({"type":"event_msg","payload":{"type":"user_message","message":"hello update test"}}),
+        json!({"type":"event_msg","payload":{"type":"task_complete"}}),
+    ];
+    fs::write(
+        &trace_path,
+        lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .expect("write trace");
+    let sync = Command::new(env!("CARGO_BIN_EXE_trace-index"))
+        .env("TRACE_INDEX_NO_UPDATE_CHECK", "1")
+        .args([
+            "--db",
+            db_path.to_str().unwrap(),
+            "index",
+            "sync",
+            trace_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("sync");
+    assert!(sync.status.success());
+    (db_path, config_enabled, config_disabled)
+}
+
+fn run_cached_cmd(cache_path: &Path, args: &[&str], env_disable: bool) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_trace-index"));
+    cmd.env_remove("CI")
+        .env("TRACE_INDEX_UPDATE_CACHE", cache_path);
+    if env_disable {
+        cmd.env("TRACE_INDEX_NO_UPDATE_CHECK", "1");
+    } else {
+        cmd.env_remove("TRACE_INDEX_NO_UPDATE_CHECK");
+    }
+    cmd.args(args).output().expect("run trace-index")
+}
+
+#[test]
+fn update_check_and_option_b_cached_notices_respect_zero_pollution_and_opt_out() {
+    let dir = tempdir().expect("tempdir");
+    let cache_path = dir.path().join("update-check.json");
+    let (db_path, config_enabled, config_disabled) = seed_tiny_index(dir.path());
+    let db_str = db_path.to_str().unwrap();
+    let cfg_on = config_enabled.to_str().unwrap();
+    let cfg_off = config_disabled.to_str().unwrap();
+
+    let mut routes = HashMap::new();
+    routes.insert(
+        "/releases/latest/download/latest".to_owned(),
+        b"9.9.9\n".to_vec(),
+    );
+    let server = MockReleaseServer::start(routes);
+
+    // 1. Explicit `update --check` discovers 9.9.9 and writes the 24h cache.
+    let check_out = run_cached_cmd(
+        &cache_path,
+        &[
+            "update",
+            "--check",
+            "--allow-http",
+            "--base-url",
+            &server.base_url,
+        ],
+        false,
+    );
+    assert!(
+        check_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+    assert!(check_out.stderr.is_empty());
+    let check_json: Value = serde_json::from_slice(&check_out.stdout).expect("json");
+    assert_eq!(check_json["data"]["status"], "update_available");
+    assert_eq!(check_json["data"]["target_version"], "9.9.9");
+    assert_eq!(check_json["data"]["update_available"], true);
+    assert!(cache_path.exists());
+    let hits_after_check = server.hits();
+    assert_eq!(hits_after_check, 1);
+
+    // 2. `index status` and `config check` surface cached `data.update` with ZERO network hits and EMPTY stderr.
+    for sub in [["index", "status"], ["config", "check"]] {
+        let out = run_cached_cmd(
+            &cache_path,
+            &["--config", cfg_on, "--db", db_str, sub[0], sub[1]],
+            false,
+        );
+        assert!(out.status.success());
+        assert!(out.stderr.is_empty());
+        let parsed: Value = serde_json::from_slice(&out.stdout).expect("json");
+        assert_eq!(parsed["data"]["update"]["latest_version"], "9.9.9");
+        assert_eq!(server.hits(), hits_after_check);
+    }
+
+    // 3. Opt-out via `update_check = false` and via `TRACE_INDEX_NO_UPDATE_CHECK=1` omits `data.update`.
+    let off_cfg = run_cached_cmd(
+        &cache_path,
+        &["--config", cfg_off, "--db", db_str, "config", "check"],
+        false,
+    );
+    assert!(off_cfg.status.success());
+    let off_cfg_json: Value = serde_json::from_slice(&off_cfg.stdout).expect("json");
+    assert!(off_cfg_json["data"].get("update").is_none());
+
+    let off_env = run_cached_cmd(
+        &cache_path,
+        &["--config", cfg_on, "--db", db_str, "index", "status"],
+        true,
+    );
+    assert!(off_env.status.success());
+    let off_env_json: Value = serde_json::from_slice(&off_env.stdout).expect("json");
+    assert!(off_env_json["data"].get("update").is_none());
+
+    // 4. Hot-path `query template run --format tsv` NEVER hits network and keeps stderr 100% empty.
+    let q_out = run_cached_cmd(
+        &cache_path,
+        &[
+            "--config",
+            cfg_on,
+            "--db",
+            db_str,
+            "query",
+            "template",
+            "run",
+            "recent-sessions",
+            "--format",
+            "tsv",
+        ],
+        false,
+    );
+    assert!(q_out.status.success() && q_out.stderr.is_empty());
+    assert_eq!(server.hits(), hits_after_check);
+
+    // 5. `CI=1` disables passive checks.
+    let ci_out = Command::new(env!("CARGO_BIN_EXE_trace-index"))
+        .env("CI", "1")
+        .env_remove("TRACE_INDEX_NO_UPDATE_CHECK")
+        .env("TRACE_INDEX_UPDATE_CACHE", &cache_path)
+        .args(["--config", cfg_on, "--db", db_str, "index", "status"])
+        .output()
+        .expect("index status under CI");
+    assert!(ci_out.status.success());
+    let ci_json: Value = serde_json::from_slice(&ci_out.stdout).expect("json");
+    assert!(ci_json["data"].get("update").is_none());
+}
+
+#[test]
+fn update_does_not_downgrade_newer_binary_and_rejects_unexpected_tar_entries() {
+    let dir = tempdir().expect("tempdir");
+    let cache_path = dir.path().join("update-check.json");
+
+    // 0. Plain HTTP without `--allow-http` is rejected.
+    let http_err = Command::new(env!("CARGO_BIN_EXE_trace-index"))
+        .args([
+            "update",
+            "--check",
+            "--base-url",
+            "http://127.0.0.1:9/releases",
+        ])
+        .output()
+        .expect("http without allow-http");
+    assert!(!http_err.status.success());
+    assert!(String::from_utf8_lossy(&http_err.stderr).contains("--allow-http"));
+
+    // 1. When latest published version (0.0.1) is older than CURRENT_VERSION, plain `update` returns up_to_date.
+    let mut old_routes = HashMap::new();
+    old_routes.insert(
+        "/releases/latest/download/latest".to_owned(),
+        b"0.0.1\n".to_vec(),
+    );
+    let old_server = MockReleaseServer::start(old_routes);
+    let out = Command::new(env!("CARGO_BIN_EXE_trace-index"))
+        .env("TRACE_INDEX_UPDATE_CACHE", &cache_path)
+        .args(["update", "--allow-http", "--base-url", &old_server.base_url])
+        .output()
+        .expect("update against older latest");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(parsed["data"]["status"], "up_to_date");
+    assert_eq!(parsed["data"]["update_available"], false);
+
+    // 2. Archive containing unexpected file entry is rejected before extraction/replacement.
+    let target = current_target();
+    let stage = dir.path().join("bad-stage");
+    fs::create_dir_all(&stage).expect("mkdir bad-stage");
+    fs::write(stage.join("LICENSE"), "MIT\n").expect("write LICENSE");
+    fs::write(stage.join("trace-index"), "#!/bin/sh\necho ok\n").expect("write bin");
+    fs::write(stage.join("extra.txt"), "evil\n").expect("write extra");
+    let archive_name = format!("trace-index-v9.9.8-{target}.tar.gz");
+    let archive_path = dir.path().join(&archive_name);
+    let tar = Command::new("tar")
+        .args(["-czf"])
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(&stage)
+        .args(["LICENSE", "trace-index", "extra.txt"])
+        .output()
+        .expect("tar");
+    assert!(tar.status.success());
+    let digest = sha256_file_cmd(&archive_path);
+    let route = format!("/releases/download/v9.9.8/{archive_name}");
+    let mut bad_tar_routes = HashMap::new();
+    bad_tar_routes.insert(route.clone(), fs::read(&archive_path).expect("read tar"));
+    bad_tar_routes.insert(
+        format!("{route}.sha256"),
+        format!("{digest}  {archive_name}\n").into_bytes(),
+    );
+    let bad_tar_server = MockReleaseServer::start(bad_tar_routes);
+    let err_out = Command::new(env!("CARGO_BIN_EXE_trace-index"))
+        .env("TRACE_INDEX_UPDATE_CACHE", &cache_path)
+        .args([
+            "update",
+            "--version",
+            "9.9.8",
+            "--allow-http",
+            "--base-url",
+            &bad_tar_server.base_url,
+        ])
+        .output()
+        .expect("update with bad tar");
+    assert!(!err_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&err_out.stderr).contains("unexpected entries"),
+        "stderr: {}",
+        String::from_utf8_lossy(&err_out.stderr)
+    );
+}
+
+#[test]
+fn update_verifies_sha256_and_atomically_replaces_isolated_binary_copy() {
+    let dir = tempdir().expect("tempdir");
+    let target = current_target();
+    let cache_path = dir.path().join("update-check.json");
+
+    // Copy the compiled binary into an isolated directory so `current_exe()` self-replaces only the copy.
+    let bin_dir = dir.path().join("bin");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    let copied_bin = bin_dir.join("trace-index");
+    fs::copy(env!("CARGO_BIN_EXE_trace-index"), &copied_bin).expect("copy trace-index binary");
+
+    let (archive_name, archive_bytes, good_sha) = build_mock_archive(dir.path(), "9.9.9", target);
+    let archive_route = format!("/releases/download/v9.9.9/{archive_name}");
+    let sha_route = format!("{archive_route}.sha256");
+
+    // 1. Bad SHA-256 MUST fail and leave the binary intact.
+    let mut bad_routes = HashMap::new();
+    bad_routes.insert(
+        "/releases/latest/download/latest".to_owned(),
+        b"9.9.9\n".to_vec(),
+    );
+    bad_routes.insert(archive_route.clone(), archive_bytes.clone());
+    bad_routes.insert(
+        sha_route.clone(),
+        format!("{}  {archive_name}\n", "0".repeat(64)).into_bytes(),
+    );
+    let bad_server = MockReleaseServer::start(bad_routes);
+
+    let fail_out = Command::new(&copied_bin)
+        .env("TRACE_INDEX_UPDATE_CACHE", &cache_path)
+        .args(["update", "--allow-http", "--base-url", &bad_server.base_url])
+        .output()
+        .expect("run update with bad sha");
+    assert!(!fail_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&fail_out.stderr).contains("SHA-256 mismatch"),
+        "stderr: {}",
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+
+    // 2. Valid SHA-256 succeeds, verifies --version, and atomically replaces copied_bin.
+    let mut good_routes = HashMap::new();
+    good_routes.insert(
+        "/releases/latest/download/latest".to_owned(),
+        b"9.9.9\n".to_vec(),
+    );
+    good_routes.insert(archive_route, archive_bytes);
+    good_routes.insert(
+        sha_route,
+        format!("{good_sha}  {archive_name}\n").into_bytes(),
+    );
+    let good_server = MockReleaseServer::start(good_routes);
+
+    let ok_out = Command::new(&copied_bin)
+        .env("TRACE_INDEX_UPDATE_CACHE", &cache_path)
+        .args([
+            "update",
+            "--allow-http",
+            "--base-url",
+            &good_server.base_url,
+        ])
+        .output()
+        .expect("run update with good sha");
+    assert!(
+        ok_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_json: Value = serde_json::from_slice(&ok_out.stdout).expect("json");
+    assert_eq!(ok_json["data"]["status"], "updated");
+    assert_eq!(ok_json["data"]["target_version"], "9.9.9");
+    assert_eq!(ok_json["data"]["sha256"], good_sha);
+    let hints = ok_json["data"]["hints"].as_array().expect("hints array");
+    assert!(
+        hints
+            .iter()
+            .any(|h| h.as_str().unwrap_or("").contains("docs get skill"))
+    );
+
+    // Executing the replaced binary now reports `trace-index 9.9.9`.
+    let ver_out = Command::new(&copied_bin)
+        .arg("--version")
+        .output()
+        .expect("replaced --version");
+    assert!(ver_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ver_out.stdout).trim(),
+        "trace-index 9.9.9"
+    );
+}

@@ -260,7 +260,8 @@ mod tests {
                 .find(|region| region.name == name)
                 .expect("region")
         };
-        assert_eq!(by_name("cli-table").body.lines().count(), 2 + 36);
+        assert_eq!(by_name("cli-table").body.lines().count(), 2 + 37);
+        assert!(by_name("cli-table").body.contains("`update`"));
         assert!(by_name("cli-table").body.contains("`query template list`"));
         assert!(by_name("cli-table").body.contains("`query template show`"));
         assert!(by_name("cli-table").body.contains("`query template run`"));
