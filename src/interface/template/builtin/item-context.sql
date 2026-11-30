@@ -1,6 +1,6 @@
 /* trace-index-template
 name = "item-context"
-description = "Fetch surrounding items around one anchor item_id across the session timeline (excludes agent.reasoning by default; keeps tool calls/outputs)"
+description = "Fetch surrounding items around one anchor item_id across the session timeline (excludes agent.reasoning by default; keeps tool calls/outputs; omits session/record provenance unless include_provenance=true)"
 min_format = 2
 default_limit = 101
 
@@ -22,6 +22,11 @@ type = "bool"
 default = false
 description = "Include agent.reasoning items in the neighborhood window"
 
+[params.include_provenance]
+type = "bool"
+default = false
+description = "Include runtime, native_id, working_directory, and physical record_ids columns"
+
 [params.max_chars]
 type = "int"
 default = 800
@@ -42,7 +47,6 @@ timeline AS (
         l.session_position,
         i.loop_position,
         i.occurred_at,
-        i.record_ids,
         i.semantic,
         ROW_NUMBER() OVER (
             ORDER BY COALESCE(l.session_position, -1), COALESCE(i.loop_position, -1), i.item_id
@@ -65,16 +69,20 @@ SELECT
     t.seq_pos - ap.seq_pos AS offset_from_anchor,
     t.item_id,
     t.session_id,
+-- #if include_provenance
     s.runtime,
     s.native_id,
     s.working_directory,
+-- #endif
     t.loop_id,
     t.session_position,
     t.loop_position,
     t.occurred_at,
     json_extract(t.semantic, '$.role') AS role,
     json_extract(t.semantic, '$.evidence_strength') AS evidence_strength,
-    t.record_ids,
+-- #if include_provenance
+    (SELECT i_rec.record_ids FROM items AS i_rec WHERE i_rec.item_id = t.item_id) AS record_ids,
+-- #endif
     b.full_bytes,
     substr(
         COALESCE(
@@ -87,7 +95,9 @@ SELECT
     ) AS preview
 FROM timeline AS t
 CROSS JOIN anchor_pos AS ap
+-- #if include_provenance
 JOIN sessions AS s ON s.session_id = t.session_id
+-- #endif
 LEFT JOIN blobs AS b
     ON b.blob_id = COALESCE(
         json_extract(t.semantic, '$.value.text.blob_id'),

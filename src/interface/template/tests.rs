@@ -352,15 +352,38 @@ fn all_builtin_templates_prepare_and_execute_across_optional_branches_and_use_in
     assert_eq!(r2.query.returned, 1);
     assert_eq!(r2.query.rows[0]["candidate_item_id"], 2);
 
-    // 3. session-transcript preserves loop_id IS NULL items + supports keyset cursor + tools toggle
+    // 3. session-transcript defaults to conversation spine (omitting runtime.* and provenance)
+    // and supports include_runtime, include_provenance, keyset cursor, and tools toggle.
     let st = registry
         .get("session-transcript")
         .expect("session-transcript");
     let r3 = execute_template(st, &store, &["session=1".to_owned()], None, TEST_BUDGET)
         .expect("session-transcript default");
-    // Item 1 (loop_id IS NULL runtime.instructions), Item 2 (human.request), Item 5 (agent.final_answer).
-    assert_eq!(r3.query.returned, 3);
-    assert_eq!(r3.query.rows[0]["item_id"], 1);
+    // Item 2 (human.request), Item 5 (agent.final_answer); runtime.instructions excluded by default.
+    assert_eq!(r3.query.returned, 2);
+    assert_eq!(r3.query.rows[0]["item_id"], 2);
+    assert!(
+        !r3.query
+            .columns
+            .iter()
+            .any(|c| c == "record_ids" || c == "native_id")
+    );
+    let r3_rt = execute_template(
+        st,
+        &store,
+        &[
+            "session=1".to_owned(),
+            "include_runtime=true".to_owned(),
+            "include_provenance=true".to_owned(),
+        ],
+        None,
+        TEST_BUDGET,
+    )
+    .expect("session-transcript with runtime + provenance");
+    assert_eq!(r3_rt.query.returned, 3);
+    assert_eq!(r3_rt.query.rows[0]["item_id"], 1);
+    assert!(r3_rt.query.columns.iter().any(|c| c == "record_ids"));
+    assert!(r3_rt.query.columns.iter().any(|c| c == "native_id"));
     let r3_cursor = execute_template(
         st,
         &store,
@@ -772,6 +795,134 @@ ORDER BY item_id
     )
     .expect("exclude_session must not hijack item_ref session scope");
     assert!(report.query.returned >= 1);
+}
+
+#[test]
+fn recent_sessions_filters_item_activity_including_null_created_at_and_long_lived_sessions() {
+    let dir = tempdir().expect("tempdir");
+    let store = Store::open(&dir.path().join("index.sqlite")).expect("open store");
+    seed_rich_fixture(&store);
+    let registry = TemplateRegistry::load(&dir.path().join("config.toml")).expect("load builtins");
+    let rs = registry.get("recent-sessions").expect("recent-sessions");
+
+    // In seed_template_test_db: session 1 created at 1_763_500_000_000, item 5 at 1_763_500_004_000.
+    // Querying strictly after session 1's created_at must still match session 1 via item activity!
+    let r = execute_template(
+        rs,
+        &store,
+        &[
+            "since=1763500003500".to_owned(),
+            "until=1763500004500".to_owned(),
+        ],
+        None,
+        TEST_BUDGET,
+    )
+    .expect("recent-sessions activity window");
+    assert_eq!(r.query.returned, 1);
+    assert_eq!(r.query.rows[0]["session_id"], 1);
+    assert_eq!(r.query.rows[0]["last_occurred_at"], 1_763_500_004_000_i64);
+
+    // A window with no items must return 0 rows even if earlier and later items straddle it.
+    let empty = execute_template(
+        rs,
+        &store,
+        &[
+            "since=1763500001200".to_owned(),
+            "until=1763500001800".to_owned(),
+        ],
+        None,
+        TEST_BUDGET,
+    )
+    .expect("empty straddled window");
+    assert_eq!(empty.query.returned, 0);
+}
+
+#[test]
+fn transcript_and_item_templates_support_time_window_provenance_and_deferred_blobs() {
+    let dir = tempdir().expect("tempdir");
+    let store = Store::open(&dir.path().join("index.sqlite")).expect("open store");
+    seed_rich_fixture(&store);
+    let registry = TemplateRegistry::load(&dir.path().join("config.toml")).expect("load builtins");
+
+    let st = registry
+        .get("session-transcript")
+        .expect("session-transcript");
+    let windowed = execute_template(
+        st,
+        &store,
+        &[
+            "session=1".to_owned(),
+            "since=1763500003500".to_owned(),
+            "until=1763500004500".to_owned(),
+        ],
+        None,
+        TEST_BUDGET,
+    )
+    .expect("session-transcript time window");
+    assert_eq!(windowed.query.returned, 1);
+    assert_eq!(windowed.query.rows[0]["item_id"], 5);
+
+    let rendered_st =
+        render_template(st, &store, &["session=1".to_owned()]).expect("render transcript");
+    let plan = explain_plan(&store, &rendered_st.sql, &rendered_st.params);
+    assert!(
+        plan.contains("MATERIALIZE ordered"),
+        "session-transcript must materialize ordered rows before joining blobs; plan:\n{plan}"
+    );
+    // Ensure every published `runtime.*` role in SEMANTIC_ROLES is covered by include_runtime=false.
+    for role in crate::domain::SEMANTIC_ROLES {
+        if role.as_str().starts_with("runtime.") {
+            assert!(
+                rendered_st.sql.contains(role.as_str()),
+                "session-transcript default exclusion missed runtime role `{}`",
+                role.as_str()
+            );
+        }
+    }
+
+    let ic = registry.get("item-context").expect("item-context");
+    let ic_default = execute_template(ic, &store, &["item_id=2".to_owned()], None, TEST_BUDGET)
+        .expect("item-context default");
+    assert!(
+        !ic_default
+            .query
+            .columns
+            .iter()
+            .any(|c| c == "record_ids" || c == "native_id")
+    );
+    let ic_prov = execute_template(
+        ic,
+        &store,
+        &["item_id=2".to_owned(), "include_provenance=true".to_owned()],
+        None,
+        TEST_BUDGET,
+    )
+    .expect("item-context provenance");
+    assert!(ic_prov.query.columns.iter().any(|c| c == "record_ids"));
+    assert!(ic_prov.query.columns.iter().any(|c| c == "native_id"));
+
+    let si = registry.get("search-items").expect("search-items");
+    let si_default = execute_template(
+        si,
+        &store,
+        &["query=gateway relay".to_owned()],
+        None,
+        TEST_BUDGET,
+    )
+    .expect("search-items default");
+    assert!(!si_default.query.columns.iter().any(|c| c == "record_ids"));
+    let si_prov = execute_template(
+        si,
+        &store,
+        &[
+            "query=gateway relay".to_owned(),
+            "include_provenance=true".to_owned(),
+        ],
+        None,
+        TEST_BUDGET,
+    )
+    .expect("search-items provenance");
+    assert!(si_prov.query.columns.iter().any(|c| c == "record_ids"));
 }
 
 fn explain_plan(

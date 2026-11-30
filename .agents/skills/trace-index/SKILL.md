@@ -26,7 +26,7 @@ trace-index schema list
 trace-index schema get <RELATION>... --compact
 ```
 
-Pass `--render` to `query template run` to resolve typed parameters (`session_ref`, `time`, `list`, etc.) and inspect the exact SQL and JSON parameters without executing, then customize with `query run --params-json '<JSON>'` or `-p key=value` when a question needs custom SQL. When the user asks to save a recurring parameterized query, place it under `<templates_dir>/<name>.sql` (path reported by `query template list`; format in `docs get how-to/query-evidence`) and validate with `trace-index config check`.
+Pass `--render` to `query template run` to resolve typed parameters (`session_ref`, `time`, `list`, etc.) and inspect the exact SQL and JSON parameters without executing, then customize with `query run --params-json '<JSON>'` or `-p key=value` when a one-off question needs custom SQL. Built-in templates are a starting baseline rather than a fixed ceiling: when a recurring domain query pattern emerges and the user wants to save it, derive a reusable template from `query template show <BUILTIN>` or `--render`, place it under `<templates_dir>/<name>.sql` (path reported by `query template list`; format in `docs get how-to/query-evidence`), and validate with `trace-index config check`.
 
 Load `trace-index docs get start-here` when the index has not been built or the first-use workflow is needed. Run `config init` only when the selected configuration file does not exist; it creates only that file and refuses to overwrite one. Use `config show` and `config check` to inspect the selected values and readiness, then run `index sync` to write the database. Do not initialize or synchronize when the existing indexed facts are sufficient.
 

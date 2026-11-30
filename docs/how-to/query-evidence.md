@@ -38,7 +38,12 @@ Every template is inspectable SQL. Pass `--render` to resolve typed parameters (
 trace-index query template run shell-calls -p program=cargo -p since=7d --render
 ```
 
-You can also add reusable custom `.sql` templates under `<config_dir>/templates/*.sql` with a leading `/* trace-index-template ... */` TOML metadata block and optional `-- #if <param>` / `-- #if !<param>` / `-- #if <param>=<value>` / `-- #else` / `-- #endif` line conditionals. User templates cannot shadow built-in names and are validated read-only by `trace-index config check`.
+You can also add reusable custom `.sql` templates under `<config_dir>/templates/*.sql` with a leading `/* trace-index-template ... */` TOML metadata block and optional `-- #if <param>` / `-- #if !<param>` / `-- #if <param>=<value>` / `-- #else` / `-- #endif` line conditionals. Built-in templates are a starting baseline: use `query run` for one-off questions, and start from `query template show <BUILTIN>` or `--render` when saving a recurring domain query as a user template. User templates cannot shadow built-in names and are validated read-only by `trace-index config check`.
+
+Key built-in template defaults:
+- `recent-sessions` sorts by latest item activity (`last_occurred_at`, falling back to `created_at`), and `since` / `until` filter item activity (`items.occurred_at`) so long-lived sessions and runtimes without `created_at` remain discoverable.
+- `session-transcript` defaults to the conversation spine (excluding `runtime.*`, `agent.reasoning`, tools, and provenance columns unless enabled via `include_runtime`, `include_reasoning`, `include_tools`, `include_provenance`, or explicit `roles`) and supports `since` / `until` time-window filtering.
+- `search-items`, `session-transcript`, and `item-context` accept `-p include_provenance=true` when physical `record_ids` (and full session identity columns on single-session templates) are needed.
 
 ## Run custom parameterized SQL
 

@@ -23,15 +23,16 @@ pub(crate) const ROOT_AFTER_HELP: &str = r"Start here (for Agents):
   trace-index schema list
 
   Built-in templates (* = required; run `query template show <NAME>` for full params/SQL):
-    recent-sessions     List recent sessions (runtime, cwd, since, until)
+    recent-sessions     List recently active sessions (runtime, cwd, since, until)
     search-sessions     FTS candidate hits aggregated by session (query*, runtime, exclude_session, cwd, roles, since, until, min_hits)
-    search-items        FTS candidate items with match-centered previews (query*, session, exclude_session, runtime, roles, since, until, contains, sort, max_chars)
-    session-transcript  Read one session timeline (session*, tail_loops, from_loop, to_loop, after_item_id, roles, include_reasoning, include_tools, max_chars)
-    item-context        Neighborhood around one item_id across its session (item_id*, window, include_reasoning, max_chars)
+    search-items        FTS candidate items with match-centered previews (query*, session, exclude_session, runtime, roles, since, until, contains, sort, include_provenance, max_chars)
+    session-transcript  Read one session timeline (session*, since, until, tail_loops, from_loop, to_loop, after_item_id, roles, include_reasoning, include_tools, include_runtime, include_provenance, max_chars)
+    item-context        Neighborhood around one item_id across its session (item_id*, window, include_reasoning, include_provenance, max_chars)
     shell-calls         Audit shell calls + paired tool.output (program, session, runtime, since, until, failed_only, max_chars)
 
-  Optional user templates for recurring read-only SQL live under <templates_dir>/<name>.sql
-  (see `query template list` and `docs get how-to/query-evidence`); validate them with `config check`.
+  User templates for recurring read-only SQL live under <templates_dir>/<name>.sql
+  (see `query template list` and `docs get how-to/query-evidence`; derive from
+  `query template show` / `--render` with user consent and validate with `config check`).
 
   Help, bundled docs, and Schema discovery match this binary. Discover exact
   names and shapes before writing custom SQL; do not guess relations, columns, or flags.
@@ -47,141 +48,64 @@ Conceptual model:
   Loop     One outer Agent execution lifecycle inside a Session.
   Item     One independently queryable fact from Agent execution and the default query root.
 
-  Loops inside a Session are ordered by session_position;
-  Items inside a Loop are ordered by loop_position. A Session-level Item can have
-  no Loop. Every Item cites a non-empty record_ids array as its physical evidence.
+  Loops order by session_position; Items inside a Loop order by loop_position
+  (Session-level Items may have no Loop). Every Item cites a non-empty record_ids array.
 
 Semantic model and SQL encoding:
-  Each Item has Semantic = {role, value, evidence_strength}. The role selects the
-  typed value; evidence_strength is structural or heuristic. items.semantic is
-  the stable SQL encoding. Top-level domain TextContent is encoded as {blob_id}
-  and resolved through blobs only when a query needs text.
+  Each Item has Semantic = {role, value, evidence_strength} (`structural` or `heuristic`).
+  The role selects the typed value; items.semantic is the stable SQL encoding. Top-level
+  domain TextContent is encoded as {blob_id} and resolved through blobs only when a query needs text.
 
 Semantic role vocabulary:
-  human.request
-    Human input that opens a new Loop.
-  human.steering
-    Human input delivered while the current Loop is still running.
-  agent.commentary
-    Agent progress or intermediate communication emitted during a Loop.
-  agent.final_answer
-    The Agent response marked as final for a Loop.
-  agent.reasoning
-    Reasoning exposed by the Runtime as full text, a summary, or unavailable.
-  agent.tool_call
-    A Runtime tool invocation with Agent-authored arguments.
-  agent.tool_call.shell
-    A tool invocation whose command-bearing arguments also have parsed shell structure.
-  agent.delegation
-    Work the Agent sends to a child Agent, optionally linked to its Session.
-  tool.output
-    The result returned by a tool, optionally linked to the calling Item.
-  subagent.activity
-    Intermediate activity associated with a child Session.
-  subagent.report
-    A result returned from a child Session to its parent Agent.
-  runtime.instructions
-    Instructions injected by the Runtime or harness, not Human input.
-  runtime.context
-    Environment, memory, file, or Session context supplied by the Runtime, not Human input.
-  runtime.state
-    Runtime-owned state or a state change placed on the Session timeline.
-  runtime.notice
-    A Runtime-owned informational or control event placed on the Session timeline.
-  runtime.compaction_summary
-    A Runtime-produced summary that replaces earlier context.
-  runtime.unknown
-    Meaningful bounded Runtime content whose more specific stable role is not yet known.
+  human.request               Human input that opens a new Loop.
+  human.steering              Human input delivered while the current Loop is still running.
+  agent.commentary            Agent progress or intermediate communication emitted during a Loop.
+  agent.final_answer          The Agent response marked as final for a Loop.
+  agent.reasoning             Reasoning exposed by the Runtime as full text, a summary, or unavailable.
+  agent.tool_call             A Runtime tool invocation with Agent-authored arguments.
+  agent.tool_call.shell       A tool invocation whose command-bearing arguments also have parsed shell structure.
+  agent.delegation            Work the Agent sends to a child Agent, optionally linked to its Session.
+  tool.output                 The result returned by a tool, optionally linked to the calling Item.
+  subagent.activity           Intermediate activity associated with a child Session.
+  subagent.report             A result returned from a child Session to its parent Agent.
+  runtime.instructions        Instructions injected by the Runtime or harness, not Human input.
+  runtime.context             Environment, memory, file, or Session context supplied by the Runtime, not Human input.
+  runtime.state               Runtime-owned state or a state change placed on the Session timeline.
+  runtime.notice              A Runtime-owned informational or control event placed on the Session timeline.
+  runtime.compaction_summary  A Runtime-produced summary that replaces earlier context.
+  runtime.unknown             Meaningful bounded Runtime content whose more specific stable role is not yet known.
 
 Public SQL surface:
   Domain Relations: sources, records, sessions, loops, items
-  Access Relations: blobs, item_search
-  Caller-owned data: session_metadata
-
-  Access Relations provide text lookup and candidate retrieval; they are not
-  additional domain objects. Facts and provenance still come from Items and Records.
+  Access Relations: blobs, item_search (text lookup and candidate retrieval; not domain objects)
+  Caller-owned data: session_metadata (independent JSON store; see `session --help` and `docs get how-to/session-metadata`)
 
 Session identity:
-  sessions.session_id is a Trace Index-local join key. sessions.native_id is the
-  Runtime-native identity. Report native_id together with runtime; keep
-  session_id for SQL joins.
+  sessions.session_id is the Trace Index-local join key; sessions.native_id is the
+  Runtime-native identity. Report native_id together with runtime; keep session_id for joins.
 
 Query correctly:
   1. Start from items and select facts with semantic.role.
   2. Join sessions or loops when Runtime, context, time, or order defines scope.
   3. Read non-text semantic.value members directly; join blobs only for text.
   4. Follow record_ids only for exact Runtime evidence or index-integrity debugging.
-  5. Use schema get for relation columns and docs get <topic> --list-sections / --section <heading> for targeted docs (e.g. docs get reference/public-schema --section 'Semantic SQL encoding' for per-role semantic.value shapes).
+  5. Use `schema get` for columns and `docs get <topic> --list-sections / --section <heading>` for targeted docs (e.g. `docs get reference/public-schema --section 'Semantic SQL encoding'`).
 
-Investigation defaults:
-  Orient with the conversation spine.
-    When the first question is what a Session was doing, begin with
-    human.request, human.steering, agent.commentary, and agent.final_answer.
-    Together they give a compact view of the Human's goals and corrections,
-    the Agent's stated progress, and the answer delivered at each Loop.
-
-    This is an orientation view, not the complete evidence set. Commentary can
-    be provisional or later corrected, and a Final Answer can report an action
-    without proving that the corresponding Tool Call succeeded.
-
-  Narrow candidates before expanding text.
-    First count or group the candidate population, then constrain it by the
-    Runtime, Session, context, time, and Semantic roles relevant to the claim.
-    Read the conversation spine for plausible Sessions before retrieving broad
-    Tool Outputs, reasoning, or whole-conversation text.
-
-    A text-search hit is only a candidate. Confirm its Session, time, role, and
-    exact Blob text before treating it as relevant evidence. A candidate that
-    helps exclude a Session can still be useful even when it is absent from the
-    final answer.
-
-  Match evidence depth to the claim.
-    Use Human roles for what the Human requested, corrected, accepted, or
-    rejected. Use Agent commentary and Final Answers for what the Agent said it
-    was doing or concluded. Use Tool Calls and Tool Outputs for what was
-    attempted and what the tool returned. Inspect physical Records only when an
-    exact Runtime field or source representation is required.
-
-  Reconstruct chronology with stable positions.
-    Order Loops by session_position and Items by loop_position. Timestamps and
-    numeric ids can help identify scope, but they are not substitutes for these
-    published ordering fields when reconstructing a Session timeline.
-
-  Preserve the intended population and missing values.
-    For a claim about a population, state the denominator before joining an
-    optional value or relationship. Report contributing and missing counts
-    separately; an inner join can silently redefine the population, and a
-    missing value is not zero.
-
-  Verify completeness at each boundary.
-    Check whether the query result is complete, whether returned cells or Blob
-    text are truncated, and whether the Runtime had already truncated a Tool
-    Output. These are independent boundaries. Partial rows or text can support
-    a bounded example, but not an exhaustive conclusion unless the missing
-    coverage is made explicit.
-
-  Stop when the requested claim is supported.
-    Expand from orientation to execution evidence only as far as the question
-    requires. Preserve unresolved ambiguity instead of selecting a convenient
-    Session, interpretation, or denominator.
-
-Caller-owned Session metadata:
-  session metadata set/get/delete stores arbitrary JSON by (runtime, native_id).
-  set replaces the whole document; no merge, inherited meaning or history recovery.
-  --metadata-db selects persistent user data independently of --db; config show
-  reports both paths. Reads never create the metadata store. The next query sees
-  committed metadata without index sync. session_metadata.session_id is null for
-  targets absent from this index. Metadata is not Runtime Record evidence.
-  Use docs get how-to/session-metadata for input, version checks and backup.
+Investigation defaults (details in `docs get how-to/query-evidence`):
+  - Orient with the conversation spine: start with human.request, human.steering, agent.commentary, and agent.final_answer. This is an orientation view, not the complete evidence set.
+  - Narrow candidates before expanding text: count/scope first; a text-search hit is only a candidate—confirm Session, time, role, and exact Blob text before citing.
+  - Match evidence depth to the claim: Human roles support Human requests/decisions; Agent commentary/answers show proposals/reports; Tool Calls/Outputs show execution; Records prove raw Runtime fields.
+  - Order Loops by session_position and Items by loop_position rather than relying on timestamps or numeric ids alone.
+  - Preserve population denominators: report contributing and missing counts separately; an inner join can silently redefine the population, and missing is not zero.
+  - Verify completeness at each boundary: query completeness, cell/Blob truncation, and Runtime Tool Output truncation. These are independent boundaries.
+  - Stop when the requested claim is supported; preserve unresolved ambiguity instead of guessing.
 
 Operational boundary:
-  Reads never synchronize or mutate the index. Default to querying directly;
-  use index status to inspect coverage, freshness, and whether index watch is
-  active for this database. Run index sync explicitly only when newly written
-  traces are required and watch is inactive (or immediate freshness is needed).
-  Commands default to compact JSON on stdout; synchronization progress and watch
-  diagnostics use stderr. Metadata set/delete write only the independent
-  metadata store; they do not modify trace or index data.
+  Reads never synchronize or mutate the index. Query directly by default; check
+  `index status` for coverage, freshness, and live `index watch` state, and run
+  `index sync` only when newly written traces are required. Commands default to
+  compact JSON on stdout (`--format tsv` for compact tabular query rows); progress
+  and diagnostics use stderr.
 
 Use '<noun> --help' for capabilities and '<noun> <verb> --help' for exact
 arguments, defaults, limits, side effects, and command-specific examples.";
@@ -988,7 +912,7 @@ mod tests {
     fn root_help_explains_every_semantic_role() {
         for role in SEMANTIC_ROLES {
             assert!(
-                ROOT_AFTER_HELP.contains(&format!("  {}\n    {}", role.as_str(), role.meaning())),
+                ROOT_AFTER_HELP.contains(&format!("  {:26}  {}", role.as_str(), role.meaning())),
                 "root Help does not explain Semantic role `{}`",
                 role.as_str()
             );
