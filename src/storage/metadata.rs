@@ -67,13 +67,24 @@ pub(crate) fn open_read(path: &Path) -> Result<Option<Connection>> {
                 .with_context(|| format!("cannot inspect metadata database {}", path.display()))?;
         }
     }
-    let uri = super::db::read_only_database_uri(&path.canonicalize()?)?;
+    let canonical = path.canonicalize()?;
+    let uri = super::db::read_only_database_uri(&canonical)?;
     let connection = Connection::open_with_flags(
         uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
     )?;
     connection.busy_timeout(Duration::from_secs(30))?;
-    validate(&connection)?;
+    if let Err(error) = validate(&connection) {
+        if let Some(sqlite_err) = error.downcast_ref::<rusqlite::Error>() {
+            let mut context = format!(
+                "failed to validate metadata database {}",
+                canonical.display()
+            );
+            super::db::append_wal_read_only_hints(&canonical, Some(sqlite_err), &mut context);
+            return Err(error.context(context));
+        }
+        return Err(error);
+    }
     Ok(Some(connection))
 }
 

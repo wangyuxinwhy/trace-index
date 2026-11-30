@@ -173,7 +173,10 @@ impl Store {
             &uri,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         )
-        .with_context(|| explain_read_only_open_failure(&canonical))?;
+        .map_err(|error| {
+            let context = explain_read_only_open_failure(&canonical, Some(&error));
+            anyhow::Error::new(error).context(context)
+        })?;
         connection
             .busy_timeout(Duration::from_secs(30))
             .context("failed to set SQLite busy timeout")?;
@@ -184,7 +187,10 @@ impl Store {
                  PRAGMA temp_store = MEMORY;
                  PRAGMA cache_size = -{PAGE_CACHE_KIB};"
             ))
-            .context("failed to configure read-only SQLite connection")?;
+            .map_err(|error| {
+                let context = explain_read_only_configure_failure(&canonical, &error);
+                anyhow::Error::new(error).context(context)
+            })?;
         let store = Self {
             connection,
             path: canonical,
@@ -657,29 +663,69 @@ pub fn display_database_path(path: &Path) -> String {
 /// locates pages through the `-shm` index it is not allowed to create. Both
 /// exist while a writer is attached, so an active `index sync` reads fine; the
 /// failing case is a non-empty WAL left behind by a writer that died.
-fn explain_read_only_open_failure(path: &Path) -> String {
+fn explain_read_only_open_failure(path: &Path, error: Option<&rusqlite::Error>) -> String {
     let mut message = format!(
         "failed to open SQLite database read-only {}",
         path.display()
     );
+    append_wal_read_only_hints(path, error, &mut message);
+    message
+}
+
+fn explain_read_only_configure_failure(path: &Path, error: &rusqlite::Error) -> String {
+    let mut message = "failed to configure read-only SQLite connection".to_owned();
+    append_wal_read_only_hints(path, Some(error), &mut message);
+    message
+}
+
+/// Appends actionable `SQLite` WAL diagnostics when a read-only open/configure
+/// fails due to missing `-shm` recovery or a read-only directory/sandbox.
+pub(crate) fn append_wal_read_only_hints(
+    path: &Path,
+    error: Option<&rusqlite::Error>,
+    message: &mut String,
+) {
     let mut wal_path = path.as_os_str().to_owned();
     wal_path.push("-wal");
     let wal_bytes = fs::metadata(PathBuf::from(wal_path))
         .map(|metadata| metadata.len())
         .unwrap_or_default();
-    if wal_bytes != 0 {
-        let mut shm_path = path.as_os_str().to_owned();
-        shm_path.push("-shm");
-        if !PathBuf::from(shm_path).exists() {
-            let _ = write!(
-                message,
-                "\nHint: the write-ahead log holds {wal_bytes} bytes but its -shm index is gone, \
-                 so a writer exited without checkpointing. Open the database once for writing, \
-                 for example with `trace-index index sync`, to recover it"
-            );
-        }
+    let mut shm_path = path.as_os_str().to_owned();
+    shm_path.push("-shm");
+    let shm_exists = PathBuf::from(shm_path).exists();
+    if wal_bytes != 0 && !shm_exists {
+        let _ = write!(
+            message,
+            "\nHint: the write-ahead log holds {wal_bytes} bytes but its -shm index is gone, \
+             so a writer exited without checkpointing. Open the database once for writing, \
+             for example with `trace-index index sync`, to recover it"
+        );
     }
-    message
+    if error.is_some_and(is_wal_shm_access_error) {
+        let dir = path.parent().unwrap_or(path);
+        let _ = write!(
+            message,
+            "\nHint: SQLite WAL mode requires creating/opening the sibling -shm shared-memory \
+             file in {} even for read-only queries. If running inside a read-only sandbox or \
+             read-only directory, allow write access to {} or run outside the sandbox so SQLite \
+             can coordinate WAL snapshots safely",
+            dir.display(),
+            dir.display()
+        );
+    }
+}
+
+fn is_wal_shm_access_error(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::CannotOpen | rusqlite::ErrorCode::ReadOnly,
+                ..
+            },
+            _
+        )
+    )
 }
 
 pub(crate) fn read_only_database_uri(path: &Path) -> Result<String> {
@@ -1172,5 +1218,73 @@ mod tests {
             plan.iter().any(|step| step.contains("items_call_item_id")),
             "expected items_call_item_id index in join plan, got: {plan:?}"
         );
+    }
+
+    #[test]
+    fn read_only_wal_error_hint_explains_shm_sandbox_requirement() {
+        let dir = tempdir().expect("tempdir");
+        let db = dir.path().join("index.sqlite");
+
+        for code in [
+            rusqlite::ErrorCode::CannotOpen,
+            rusqlite::ErrorCode::ReadOnly,
+        ] {
+            let err = rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error {
+                    code,
+                    extended_code: 14,
+                },
+                None,
+            );
+            let mut msg = "failed to configure read-only SQLite connection".to_owned();
+            super::append_wal_read_only_hints(&db, Some(&err), &mut msg);
+            assert!(msg.contains("SQLite WAL mode requires"), "{msg}");
+            assert!(msg.contains("-shm"), "{msg}");
+            assert!(msg.contains(&dir.path().display().to_string()), "{msg}");
+        }
+
+        let unrelated = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::DatabaseBusy,
+                extended_code: 5,
+            },
+            None,
+        );
+        let mut msg = "busy".to_owned();
+        super::append_wal_read_only_hints(&db, Some(&unrelated), &mut msg);
+        assert_eq!(msg, "busy");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_directory_emits_wal_shm_hint() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct RestorePerm<'a>(&'a std::path::Path);
+        impl Drop for RestorePerm<'_> {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let dir = tempdir().expect("tempdir");
+        let ro_dir = dir.path().join("ro");
+        fs::create_dir_all(&ro_dir).expect("mkdir ro");
+        let database = ro_dir.join("index.sqlite");
+        {
+            let _store = Store::open(&database).expect("create WAL store");
+        }
+
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).expect("chmod 555");
+        let _guard = RestorePerm(&ro_dir);
+
+        // Skip assertion if running as root (CAP_DAC_OVERRIDE ignores 0555).
+        if let Err(err) = Store::open_read_only(&database) {
+            let rendered = format!("{err:#}");
+            assert!(
+                rendered.contains("SQLite WAL mode requires") && rendered.contains("-shm"),
+                "expected WAL -shm hint in error: {rendered}"
+            );
+        }
     }
 }
