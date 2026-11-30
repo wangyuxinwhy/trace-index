@@ -1,6 +1,6 @@
 /* trace-index-template
 name = "recent-sessions"
-description = "List recent sessions with loop/item counts, optionally filtered by runtime, working_directory, or time"
+description = "List recently active sessions with loop/item counts, sorted by latest item activity (since/until filter item occurred_at, including long-lived sessions and sessions without created_at)"
 min_format = 2
 default_limit = 30
 
@@ -14,11 +14,11 @@ description = "Filter sessions whose working_directory contains this substring"
 
 [params.since]
 type = "time"
-description = "Lower bound on sessions.created_at (e.g. 7d, 24h, epoch_ms, or RFC 3339 with offset)"
+description = "Lower bound on session item activity (items.occurred_at; e.g. 7d, 24h, epoch_ms, or RFC 3339 with offset)"
 
 [params.until]
 type = "time"
-description = "Upper bound on sessions.created_at (e.g. 1d, epoch_ms, or RFC 3339 with offset)"
+description = "Upper bound on session item activity (items.occurred_at; e.g. 1d, epoch_ms, or RFC 3339 with offset)"
 */
 SELECT
     s.session_id,
@@ -27,6 +27,7 @@ SELECT
     s.name,
     s.working_directory,
     s.created_at,
+    (SELECT MAX(i.occurred_at) FROM items AS i WHERE i.session_id = s.session_id) AS last_occurred_at,
     (SELECT COUNT(*) FROM loops AS l WHERE l.session_id = s.session_id) AS loop_count,
     (SELECT COUNT(*) FROM items AS i WHERE i.session_id = s.session_id) AS item_count
 FROM sessions AS s
@@ -38,9 +39,21 @@ WHERE s.session_id IS NOT NULL
   AND instr(COALESCE(s.working_directory, ''), :cwd) > 0
 -- #endif
 -- #if since
-  AND s.created_at >= :since
+  AND EXISTS (
+      SELECT 1
+      FROM items AS i
+      WHERE i.session_id = s.session_id
+        AND i.occurred_at >= :since
+        AND (:until IS NULL OR i.occurred_at <= :until)
+  )
 -- #endif
 -- #if until
-  AND s.created_at <= :until
+  AND EXISTS (
+      SELECT 1
+      FROM items AS i
+      WHERE i.session_id = s.session_id
+        AND i.occurred_at <= :until
+        AND (:since IS NULL OR i.occurred_at >= :since)
+  )
 -- #endif
-ORDER BY s.created_at DESC, s.session_id DESC
+ORDER BY COALESCE(last_occurred_at, s.created_at) DESC, s.session_id DESC

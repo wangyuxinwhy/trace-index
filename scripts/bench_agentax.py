@@ -453,45 +453,25 @@ def run_static_benchmark(binary: str, db_path: Path, agy_noisy_native: str) -> d
     }
 
     # Inspect which parameters built-in templates actually expose in this binary!
-    rs_params = inspect_template_params(binary, "recent-sessions")
     st_params = inspect_template_params(binary, "session-transcript")
+    si_params = inspect_template_params(binary, "search-items")
 
     tasks_report: dict[str, Any] = {}
 
     # T1: Active sessions in window 2026-10-19T00:00:00Z..2026-10-20T00:00:00Z
+    # Outcome-driven: try recent-sessions with since/until first; only fall back to
+    # schema discovery + custom SQL if the long-lived session (codex-long-01) is missed.
     rec = WorkflowRecorder(binary, db_path)
-    if "active_since" in rs_params and "active_until" in rs_params:
-        out, _ = rec.invoke(
-            [
-                "query", "template", "run", "recent-sessions",
-                "-p", "active_since=2026-10-19T00:00:00Z",
-                "-p", "active_until=2026-10-20T00:00:00Z",
-                "--format", "tsv",
-            ],
-            kind="template",
-        )
-    elif "activity_since" in rs_params and "activity_until" in rs_params:
-        out, _ = rec.invoke(
-            [
-                "query", "template", "run", "recent-sessions",
-                "-p", "activity_since=2026-10-19T00:00:00Z",
-                "-p", "activity_until=2026-10-20T00:00:00Z",
-                "--format", "tsv",
-            ],
-            kind="template",
-        )
-    else:
-        # On v0.6.1: recent-sessions only filters created_at -> misses codex-long-01!
-        # Agent tries recent-sessions, discovers gap via schema get, then falls back to custom SQL.
-        rec.invoke(
-            [
-                "query", "template", "run", "recent-sessions",
-                "-p", "since=2026-10-19T00:00:00Z",
-                "-p", "until=2026-10-20T00:00:00Z",
-                "--format", "tsv",
-            ],
-            kind="template",
-        )
+    out, _ = rec.invoke(
+        [
+            "query", "template", "run", "recent-sessions",
+            "-p", "since=2026-10-19T00:00:00Z",
+            "-p", "until=2026-10-20T00:00:00Z",
+            "--format", "tsv",
+        ],
+        kind="template",
+    )
+    if "codex-long-01" not in out:
         rec.invoke(["schema", "get", "sessions", "items", "--compact"], kind="discovery")
         out, _ = rec.invoke(
             [
@@ -625,25 +605,40 @@ def run_static_benchmark(binary: str, db_path: Path, agy_noisy_native: str) -> d
 
     # T8: Physical record provenance & verification
     rec = WorkflowRecorder(binary, db_path)
-    hit_out, _ = rec.invoke(
-        [
-            "query", "template", "run", "search-items",
-            "-p", "query=artifact_manifest_v9",
-            "-p", "session=codex:codex-prov-01",
-            "--format", "tsv",
-        ],
-        kind="template",
-    )
-    hit_item_id = hit_out.splitlines()[1].split("\t")[0]
-    rec_sql_out, _ = rec.invoke(
-        [
-            "query", "run",
-            f"SELECT record_ids FROM items WHERE item_id = {hit_item_id}",
-            "--format", "tsv",
-        ],
-        kind="fallback_sql",
-    )
-    record_ids = json.loads(rec_sql_out.splitlines()[1].strip())
+    if "include_provenance" in si_params:
+        hit_out, _ = rec.invoke(
+            [
+                "query", "template", "run", "search-items",
+                "-p", "query=artifact_manifest_v9",
+                "-p", "session=codex:codex-prov-01",
+                "-p", "include_provenance=true",
+                "--format", "tsv",
+            ],
+            kind="template",
+        )
+        header = hit_out.splitlines()[0].split("\t")
+        row_vals = hit_out.splitlines()[1].split("\t")
+        record_ids = json.loads(row_vals[header.index("record_ids")])
+    else:
+        hit_out, _ = rec.invoke(
+            [
+                "query", "template", "run", "search-items",
+                "-p", "query=artifact_manifest_v9",
+                "-p", "session=codex:codex-prov-01",
+                "--format", "tsv",
+            ],
+            kind="template",
+        )
+        hit_item_id = hit_out.splitlines()[1].split("\t")[0]
+        rec_sql_out, _ = rec.invoke(
+            [
+                "query", "run",
+                f"SELECT record_ids FROM items WHERE item_id = {hit_item_id}",
+                "--format", "tsv",
+            ],
+            kind="fallback_sql",
+        )
+        record_ids = json.loads(rec_sql_out.splitlines()[1].strip())
     rid = str(record_ids[0])
     ver_out, _ = rec.invoke(["record", "verify", rid], kind="record")
     insp_out, _ = rec.invoke(["record", "inspect", rid], kind="record")

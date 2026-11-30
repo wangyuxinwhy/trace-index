@@ -44,6 +44,11 @@ values = ["relevance", "recent"]
 default = "relevance"
 description = "Ordering mode: relevance (FTS5 BM25 rank) or recent (occurred_at DESC, item_id DESC)"
 
+[params.include_provenance]
+type = "bool"
+default = false
+description = "Include physical record_ids column on returned candidate rows"
+
 [params.max_chars]
 type = "int"
 default = 300
@@ -107,6 +112,9 @@ SELECT
     m.occurred_at,
     m.role,
     m.evidence_strength,
+-- #if include_provenance
+    (SELECT i_rec.record_ids FROM items AS i_rec WHERE i_rec.item_id = m.candidate_item_id) AS record_ids,
+-- #endif
     b.full_bytes,
 -- #if contains
     search_snippet(b.text, :query, :max_chars, :contains) AS preview
