@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use crate::indexing::watch::WatchStatus;
+use crate::interface::update::UpdateNotice;
 use crate::storage::db::IndexingPolicy;
 
 #[derive(Debug, Clone, Serialize)]
@@ -233,6 +234,9 @@ pub struct StatusReport {
     pub incomplete_sources: usize,
     /// Live event-watcher and user-level OS service status for this database.
     pub watch: WatchStatus,
+    /// Optional cached update availability notice (omitted when up to date or disabled).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<UpdateNotice>,
     /// Which semantic roles this index actually holds, and from which
     /// adapters. The compiled vocabulary says what the code can produce; this
     /// says what the corpus did produce, and the two disagreeing is how an

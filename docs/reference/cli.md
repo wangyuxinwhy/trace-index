@@ -49,11 +49,12 @@ The first `trace-index --help` screen establishes the complete prerequisite mode
 | `record export` | Write one byte-exact verified Record to a file |
 | `asset` | Extract inline media referenced by Records |
 | `asset extract` | Decode one inline asset and write it to a file |
+| `update` | Check for updates or self-update the trace-index binary from published releases |
 
 <!-- /generated -->
 
 Use `trace-index --help`, `trace-index <noun> --help`, and `trace-index <noun> <verb> --help` for version-matched concepts and command details.
 
-`docs`, `config`, `schema`, `query template list`, `query template show`, `index watch status`, and `session metadata` can operate without opening the index. `index sync` and `index watch run` write the trace index; `index watch install/uninstall` manage an opt-in user-level OS service; `session metadata set/delete` write the independent caller-owned metadata store. Queries (including `query template run`) open the selected index and metadata store read-only. See [Session Metadata](../how-to/session-metadata.md) for whole-document replacement and version checks.
+`docs`, `config`, `schema`, `query template list`, `query template show`, `index watch status`, `session metadata`, and `update` can operate without opening the index. `index sync` and `index watch run` write the trace index; `index watch install/uninstall` manage an opt-in user-level OS service; `session metadata set/delete` write the independent caller-owned metadata store; `update` replaces the current executable unless `--check` is passed. Queries (including `query template run`) open the selected index and metadata store read-only. See [Session Metadata](../how-to/session-metadata.md) for whole-document replacement and version checks.
 
 The CLI does not replace SQL with opaque ad-hoc subcommands: named SQL templates under `query template` remain transparent SQL statements inspectable via `show` and `--render`. Any new command must establish a safety or side-effect boundary, expose a capability SQL cannot reliably express, or be justified by repeated experiments.

@@ -9,7 +9,7 @@ use clap::error::{ContextKind, ErrorKind};
 use super::{
     AssetCommand, Cli, Command, ConfigCommand, DocsCommand, DocsOutput, IndexCommand,
     MAX_SQL_INPUT_BYTES, QueryCommand, QueryFormat, QueryRunArgs, QueryTemplateCommand,
-    RecordCommand, SchemaCommand, StderrProgress, WatchCommand,
+    RecordCommand, SchemaCommand, StderrProgress, UpdateArgs, WatchCommand,
 };
 use crate::indexing::indexer::IndexOptions;
 use crate::indexing::status::status;
@@ -27,6 +27,7 @@ use crate::interface::query::{
     query_sql_with_params, write_query_tsv,
 };
 use crate::interface::template::{TemplateRegistry, execute_template, render_template};
+use crate::interface::update::{self, UpdateOptions};
 use crate::storage::db::{IndexingPolicy, Store};
 
 pub(crate) fn run() -> Result<()> {
@@ -39,6 +40,12 @@ pub(crate) fn run() -> Result<()> {
     match command {
         Command::Docs { command } => run_docs(command),
         Command::Schema { command } => run_declared_schema(command),
+        Command::Update(args) => run_update_command(
+            args,
+            config_file.as_deref(),
+            database.as_deref(),
+            metadata_db.as_deref(),
+        ),
         Command::Config { command } => run_config(
             command,
             config_file.as_deref(),
@@ -108,7 +115,10 @@ fn run_operational(command: Command, loaded: &LoadedConfig) -> Result<()> {
         }
         Command::Record { command } => run_record(&store, command),
         Command::Asset { command } => run_asset(&store, command),
-        Command::Docs { .. } | Command::Config { .. } | Command::Session { .. } => {
+        Command::Docs { .. }
+        | Command::Config { .. }
+        | Command::Session { .. }
+        | Command::Update(_) => {
             unreachable!("non-operational commands are dispatched before opening the database")
         }
     }
@@ -185,6 +195,28 @@ fn cli_error_hint(error: &clap::Error) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+fn run_update_command(
+    args: UpdateArgs,
+    config_file: Option<&std::path::Path>,
+    database: Option<&std::path::Path>,
+    metadata_db: Option<&std::path::Path>,
+) -> Result<()> {
+    let watch_status = config::load_selected(config_file, database, metadata_db)
+        .ok()
+        .map(|loaded| inspect_watch_status(&loaded.effective.database.path));
+    let report = update::run_update(
+        &UpdateOptions {
+            check: args.check,
+            version: args.version,
+            force: args.force,
+            base_url: args.base_url,
+            allow_http: args.allow_http,
+        },
+        watch_status.as_ref(),
+    )?;
+    print_envelope(&report)
 }
 
 fn run_docs(command: DocsCommand) -> Result<()> {
@@ -267,7 +299,12 @@ fn run_config(
                 });
             }
             let valid = report.valid;
+            report.update = update::maybe_check_cached_update(report.config.update_check.value);
+            let tty_notice = report.update.clone();
             print_envelope(&report)?;
+            if let Some(notice) = tty_notice {
+                update::emit_tty_notice_if_interactive(&notice);
+            }
             if !valid {
                 bail!("configuration check found errors");
             }
@@ -323,7 +360,13 @@ fn run_index(store: &mut Store, loaded: &LoadedConfig, command: IndexCommand) ->
             }
         }
         IndexCommand::Status => {
-            print_envelope(&status(store, &loaded.effective.database.path)?)?;
+            let mut report = status(store, &loaded.effective.database.path)?;
+            report.update = update::maybe_check_cached_update(loaded.effective.update_check.value);
+            let tty_notice = report.update.clone();
+            print_envelope(&report)?;
+            if let Some(notice) = tty_notice {
+                update::emit_tty_notice_if_interactive(&notice);
+            }
         }
         IndexCommand::Watch { .. } => {
             unreachable!("index watch is dispatched before opening the database")

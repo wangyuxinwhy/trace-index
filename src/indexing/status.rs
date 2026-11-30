@@ -44,6 +44,7 @@ pub fn status(store: &Store, database_path: &Path) -> Result<StatusReport> {
         indexed_bytes: u64::try_from(indexed_bytes)?,
         incomplete_sources: usize::try_from(incomplete_sources)?,
         watch: inspect_watch_status(database_path),
+        update: None,
         observed_roles: observed_roles(&snapshot)?,
     };
     snapshot.finish()?;
