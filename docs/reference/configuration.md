@@ -36,7 +36,7 @@ Fields:
 - `update_check`: optional boolean controlling passive 24-hour cached update checks on `index status` and `config check` (defaults to `true`; also disabled when `TRACE_INDEX_NO_UPDATE_CHECK=1` or `CI` is set). Read queries (`query`, `schema`, `docs`, `record`, `asset`, `session`) and `index sync` never perform update checks or emit update notices. Older CLI versions reject `update_check` under the unknown-field rule.
 - `indexing.max_indexed_record_bytes`: maximum bytes retained and parsed for one JSONL Record. The built-in value is `16777216`.
 - `indexing.max_published_text_bytes`: maximum UTF-8 bytes published for one Semantic text value. The built-in value is `65536`.
-- `roots`: zero or more Source files or directories recursively searched for `.jsonl` and Codex `.jsonl.zst` Sources.
+- `roots`: zero or more Source files or directories recursively searched for `.jsonl`, Codex `.jsonl.zst`, and DSH `.jsonl.zstd` Sources.
 - `roots[].label`: optional diagnostic label. It does not select the Runtime Adapter.
 - `roots[].path`: Source file or directory path.
 

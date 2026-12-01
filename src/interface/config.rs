@@ -526,7 +526,7 @@ pub(crate) fn check_selected(
             Ok(_) => issues.push(ConfigCheckIssue {
                 level: ConfigCheckLevel::Error,
                 code: "unsupported_root_type",
-                message: "a root must be a directory, a .jsonl file, or a Codex .jsonl.zst file"
+                message: "a root must be a directory, a .jsonl file, a Codex .jsonl.zst file, or a DSH .jsonl.zstd file"
                     .to_owned(),
                 path: Some(root.path.clone()),
             }),
@@ -730,6 +730,7 @@ fn discover_standard_roots(context: &ResolutionContext) -> Result<Vec<FileRootCo
     Ok([
         ("codex", home.join(".codex/sessions")),
         ("pi", home.join(".pi/agent/sessions")),
+        ("dsh", home.join(".dsh/sessions")),
         ("claude", home.join(".claude/projects")),
         ("antigravity", home.join(".gemini/antigravity-cli/brain")),
     ]

@@ -6,7 +6,7 @@ default_limit = 30
 
 [params.runtime]
 type = "string"
-description = "Filter to one runtime (e.g. codex, claude, pi, antigravity)"
+description = "Filter to one runtime (e.g. codex, claude, pi, antigravity, dsh)"
 
 [params.cwd]
 type = "string"

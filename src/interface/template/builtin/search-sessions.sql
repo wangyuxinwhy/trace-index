@@ -11,7 +11,7 @@ description = "Search terms passed to search_query()"
 
 [params.runtime]
 type = "string"
-description = "Filter to one runtime (e.g. codex, claude, pi, antigravity)"
+description = "Filter to one runtime (e.g. codex, claude, pi, antigravity, dsh)"
 
 [params.exclude_session]
 type = "session_ref"

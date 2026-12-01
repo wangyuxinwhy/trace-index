@@ -9,6 +9,7 @@ use super::projection::{RecordFacts, SessionProjection};
 use super::runtime::antigravity::{self, AntigravityProjector};
 use super::runtime::claude::ClaudeProjector;
 use super::runtime::codex::CodexProjector;
+use super::runtime::dsh::{self, DshProjector};
 use super::runtime::pi::PiProjector;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,15 +18,21 @@ pub(crate) enum AdapterKind {
     Pi,
     Claude,
     Antigravity,
+    Dsh,
 }
 
 impl AdapterKind {
+    /// Canonical list of Runtime names supported by this binary, used to keep
+    /// storage CHECK constraints and metadata validation synchronized.
+    pub(crate) const ALL_NAMES: &[&str] = &["codex", "claude", "pi", "antigravity", "dsh"];
+
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Codex => "codex",
             Self::Pi => "pi",
             Self::Claude => "claude",
             Self::Antigravity => "antigravity",
+            Self::Dsh => "dsh",
         }
     }
 }
@@ -46,7 +53,11 @@ pub(crate) fn detect_at(bytes: &[u8], path: Option<&Path>) -> Result<AdapterKind
         }
         bail!("unsupported Antigravity trace: the first record is not a transcript step");
     }
+    if dsh::is_header(&value) {
+        return Ok(AdapterKind::Dsh);
+    }
     if record_type == "session"
+        && value.get("createdAt").is_none()
         && value.get("id").and_then(Value::as_str).is_some()
         && value.get("cwd").and_then(Value::as_str).is_some()
     {
@@ -88,6 +99,7 @@ pub(crate) fn record_facts(adapter: AdapterKind, value: &Value) -> RecordFacts {
     match adapter {
         AdapterKind::Codex => super::runtime::codex::record_facts(value),
         AdapterKind::Pi => super::runtime::pi::record_facts(value),
+        AdapterKind::Dsh => dsh::record_facts(value),
         AdapterKind::Claude => super::runtime::claude::record_facts(value),
         AdapterKind::Antigravity => antigravity::record_facts(value),
     }
@@ -104,6 +116,7 @@ pub(crate) enum Projector {
     // carry very different amounts of state.
     Codex(Box<CodexProjector>),
     Pi(Box<PiProjector>),
+    Dsh(Box<DshProjector>),
     Claude(Box<ClaudeProjector>),
     Antigravity(Box<AntigravityProjector>),
 }
@@ -113,6 +126,7 @@ impl Projector {
         Ok(match adapter {
             AdapterKind::Codex => Self::Codex(Box::new(CodexProjector::new(max_text_bytes))),
             AdapterKind::Pi => Self::Pi(Box::new(PiProjector::new(max_text_bytes))),
+            AdapterKind::Dsh => Self::Dsh(Box::new(DshProjector::new(max_text_bytes))),
             AdapterKind::Claude => Self::Claude(Box::new(ClaudeProjector::new(max_text_bytes))),
             AdapterKind::Antigravity => {
                 let Some((id, _)) = antigravity::transcript(path) else {
@@ -127,6 +141,7 @@ impl Projector {
         match self {
             Self::Codex(projector) => projector.push(seq, value),
             Self::Pi(projector) => projector.push(seq, value),
+            Self::Dsh(projector) => projector.push(seq, value),
             Self::Claude(projector) => projector.push(seq, value),
             Self::Antigravity(projector) => projector.push(seq, value),
         }
@@ -139,7 +154,7 @@ impl Projector {
         match self {
             Self::Codex(projector) => projector.can_skip_prefix_record(bytes),
             Self::Antigravity(projector) => projector.can_skip_prefix_record(bytes),
-            Self::Pi(_) | Self::Claude(_) => false,
+            Self::Pi(_) | Self::Claude(_) | Self::Dsh(_) => false,
         }
     }
 
@@ -149,6 +164,7 @@ impl Projector {
         match self {
             Self::Codex(projector) => projector.drain_completed(),
             Self::Pi(projector) => projector.drain_completed(),
+            Self::Dsh(projector) => projector.drain_completed(),
             Self::Claude(projector) => projector.drain_completed(),
             Self::Antigravity(_) => Vec::new(),
         }
@@ -158,6 +174,7 @@ impl Projector {
         match self {
             Self::Codex(projector) => projector.finish(),
             Self::Pi(projector) => projector.finish(),
+            Self::Dsh(projector) => projector.finish(),
             Self::Claude(projector) => projector.finish(),
             Self::Antigravity(projector) => vec![projector.finish()],
         }
