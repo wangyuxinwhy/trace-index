@@ -386,6 +386,7 @@ impl Store {
 
         if version == STORAGE_FORMAT {
             let validated_version = self.validate_schema()?;
+            super::runtime_constraints::ensure_current_runtimes(&mut self.connection)?;
             // A cold build defers query-only indexes. If the process is killed,
             // the next write-mode open restores them before synchronization.
             // Every statement is idempotent and no correctness constraint is
@@ -454,7 +455,7 @@ impl Store {
     }
 }
 
-fn register_query_functions(connection: &Connection, storage_format: u32) -> Result<()> {
+pub(super) fn register_query_functions(connection: &Connection, storage_format: u32) -> Result<()> {
     let flags = FunctionFlags::SQLITE_UTF8
         | FunctionFlags::SQLITE_DETERMINISTIC
         | FunctionFlags::SQLITE_INNOCUOUS;

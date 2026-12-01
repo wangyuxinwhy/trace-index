@@ -1,11 +1,11 @@
 ---
 title: Supported Trace Formats
-description: Recognized Codex, Pi, Claude Code, and Antigravity CLI JSONL Sources and edge-case behavior.
+description: Recognized Codex, Pi, Claude Code, Antigravity CLI, and DeepSeek Harness (DSH) JSONL Sources and edge-case behavior.
 ---
 
 # Supported Trace Formats
 
-Trace Index recognizes JSONL Sources written by Codex, Pi, Claude Code, and Antigravity CLI. A Source must provide enough Runtime evidence to establish one logical Session identity before domain facts are published.
+Trace Index recognizes JSONL Sources written by Codex, Pi, Claude Code, Antigravity CLI, and DeepSeek Harness (DSH). A Source must provide enough Runtime evidence to establish one logical Session identity before domain facts are published.
 
 ## Common ingestion behavior
 
@@ -44,6 +44,14 @@ Use `config init --discover` (which includes `~/.gemini/antigravity-cli/brain` w
 Explicit user inputs start heuristic Loop groupings for navigation. Planner text is searchable as heuristic commentary. Loop counts measure those groupings, whose end and outcome stay absent. Model names, reasoning text and tool-call arguments come from planner steps. A declared `run_command` with `CommandLine` supplies the planned Shell syntax and any working directory declared in the call. Execution and its actual working directory require separate evidence. Generic steps and checkpoints remain Records. Session creation time, Session working directory, output-to-call links, exit codes and usage are absent from the projection. Use `items.occurred_at` for event-time filters. A short transcript may already contain producer-truncated text or arguments. Blob byte counts describe the text actually retained in the selected Source.
 
 This input scope covers local CLI transcript files. The desktop and IDE use the same path suffix, so establish that an explicitly supplied or relocated transcript came from the CLI before indexing it. Conversation databases, desktop and IDE stores, and headless stdout event streams are outside the supported input contract.
+
+## DeepSeek Harness (DSH)
+
+The Runtime key is `dsh`. The Adapter recognizes DeepSeek Harness v4 Session JSONL Sources (`session.v4.jsonl` and Zstandard-compressed `session.v4.jsonl.zstd`) from their version-4 Session header (with or without a working directory) and distinguishes them from Pi before projecting either format. `config init --discover` includes `~/.dsh/sessions` when present; lock files (`session.lock`) are ignored. When both plain and compressed siblings exist at the same base path, discovery selects the plain file. Switching between sibling encodings preserves Source and Record identities when the decoded stream retains the indexed prefix; a divergent or shorter sibling is skipped unless `--rebuild` is passed. An invalid compressed stream fails that Source atomically without replacing indexed evidence, and a valid stream ending in a partial JSONL line follows the same complete-line rule as plain Sources.
+
+DSH provides explicit Session metadata (including fork and subagent parent lineage), native turn boundaries and outcomes, model configuration and context capacity, producer-attributed human versus synthetic inputs, reasoning and assistant text blocks, tool calls (including parsed shell structure for declared shell tools), correlated tool outputs, subagent delegations and reports, and compaction summaries. Lifecycle, inbox-queue, and control bookkeeping records remain in the physical Record layer without creating duplicate timeline Items.
+
+Existing Format 5 indexes receive an additive in-place Runtime-constraint upgrade on a write-mode open without changing the storage format or rebuilding unrelated tables. Read-only opens never modify the database.
 
 ## Runtime evolution
 

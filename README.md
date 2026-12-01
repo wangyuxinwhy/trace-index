@@ -1,6 +1,6 @@
 # Trace Index
 
-Trace Index is a local, bounded-memory query plane for Agent trace files. It indexes Codex, Pi, Claude Code, and Antigravity CLI JSONL traces into a source-traceable, read-only SQL surface while preserving the path back to the original Records.
+Trace Index is a local, bounded-memory query plane for Agent trace files. It indexes Codex, Pi, Claude Code, Antigravity CLI, and DeepSeek Harness (DSH) JSONL traces into a source-traceable, read-only SQL surface while preserving the path back to the original Records.
 
 [Documentation](https://wangyuxinwhy.github.io/trace-index/) · [Start here](https://wangyuxinwhy.github.io/trace-index/start-here) · [Install](https://wangyuxinwhy.github.io/trace-index/how-to/install)
 
@@ -71,3 +71,7 @@ npm run docs:build
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the public contract and verification expectations.
+
+## Acknowledgments
+
+- **chenpeirong.hsq** (`chenpr.hsq@gmail.com`) — DeepSeek Harness (`dsh`) v4 trace adapter and tests.

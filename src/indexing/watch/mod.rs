@@ -732,7 +732,9 @@ fn is_trace_extension(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    ends_with_ignore_ascii_case(name, ".jsonl") || ends_with_ignore_ascii_case(name, ".jsonl.zst")
+    ends_with_ignore_ascii_case(name, ".jsonl")
+        || ends_with_ignore_ascii_case(name, ".jsonl.zst")
+        || ends_with_ignore_ascii_case(name, ".jsonl.zstd")
 }
 
 fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool {
@@ -891,6 +893,9 @@ mod tests {
         assert!(!filter.accepts(&PathBuf::from("/tmp/trace-index/notes.md")));
         assert!(filter.accepts(&PathBuf::from("/tmp/sessions/rollout.jsonl")));
         assert!(filter.accepts(&PathBuf::from("/tmp/sessions/rollout.jsonl.zst")));
+        assert!(filter.accepts(&PathBuf::from("/tmp/sessions/session.v4.jsonl.zstd")));
+        assert!(filter.accepts(&PathBuf::from("/tmp/sessions/SESSION.V4.JSONL.ZSTD")));
+        assert!(!filter.accepts(&PathBuf::from("/tmp/sessions/session.lock")));
         assert!(!filter.accepts(&PathBuf::from(
             "/tmp/brain/12345678-1234-1234-1234-123456789abc/.system_generated/steps/1/out.jsonl"
         )));

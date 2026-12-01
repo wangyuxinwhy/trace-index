@@ -19,7 +19,7 @@ description = "Exclude one already-indexed session (id:<n>, native:<id>, <runtim
 
 [params.runtime]
 type = "string"
-description = "Filter to one runtime (e.g. codex, claude, pi, antigravity)"
+description = "Filter to one runtime (e.g. codex, claude, pi, antigravity, dsh)"
 
 [params.roles]
 type = "list"

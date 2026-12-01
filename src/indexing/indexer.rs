@@ -27,7 +27,7 @@ use crate::adapters::projection::{RecordFacts, SessionProjection};
 use crate::adapters::runtime::antigravity;
 use crate::ingest::source::{
     IndexingSource, PrefixVerify, READ_BUFFER_BYTES, RecordRead, RecordReadInto,
-    alternate_encoding, discover_jsonl_files, is_compressed, modified_ns, open_for_indexing,
+    alternate_encodings, discover_jsonl_files, is_compressed, modified_ns, open_for_indexing,
     prefix_hasher, read_bounded_record, read_bounded_record_into, read_bounded_record_with_verify,
 };
 use crate::interface::output::{IndexMetrics, IndexReport, SourceIndexResult};
@@ -373,9 +373,9 @@ fn open_source_for_sync<'a>(
         canonical,
         options.max_record_bytes.max(MAX_ADAPTER_DETECTION_BYTES),
     )?;
-    if is_compressed(canonical) && adapter != AdapterKind::Codex {
+    if is_compressed(canonical) && !matches!(adapter, AdapterKind::Codex | AdapterKind::Dsh) {
         return Err(UnrecognizedSource(format!(
-            "{}: Zstandard input is supported for Codex traces",
+            "{}: Zstandard input is supported for Codex and DSH traces",
             canonical.display()
         ))
         .into());
@@ -1781,11 +1781,18 @@ fn encoding_source_state(
     locator: &str,
 ) -> Result<(Option<SourceState>, bool)> {
     let state = source_state(transaction, locator)?;
-    if state.is_some() || adapter != AdapterKind::Codex {
+    if state.is_some() || !matches!(adapter, AdapterKind::Codex | AdapterKind::Dsh) {
         return Ok((state, false));
     }
-    let alternate = source_state(transaction, &alternate_encoding(path).to_string_lossy())?
-        .filter(|existing| existing.adapter == adapter.name());
+    let mut alternate = None;
+    for sibling in alternate_encodings(path) {
+        if let Some(existing) = source_state(transaction, &sibling.to_string_lossy())?
+            .filter(|existing| existing.adapter == adapter.name())
+        {
+            alternate = Some(existing);
+            break;
+        }
+    }
     let encoding_changed = alternate.is_some();
     Ok((alternate, encoding_changed))
 }

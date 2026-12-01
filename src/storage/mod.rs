@@ -5,6 +5,7 @@ pub(crate) mod db;
 pub(crate) mod persist;
 pub(crate) mod persist_diff;
 pub(crate) mod public_schema;
+mod runtime_constraints;
 pub(crate) mod schema;
 mod schema_v5;
 pub(crate) mod search;

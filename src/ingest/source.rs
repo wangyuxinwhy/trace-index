@@ -14,7 +14,7 @@ use crate::adapters::runtime::antigravity;
 pub(crate) const READ_BUFFER_BYTES: usize = 64 * 1024;
 const DECOMPRESS_BUFFER_BYTES: usize = 256 * 1024;
 const PREFIX_VERIFY_BUFFER_BYTES: usize = 256 * 1024;
-/// Upper bound for holding a decompressed `.jsonl.zst` archive in the reusable
+/// Upper bound for holding a decompressed Zstandard archive in the reusable
 /// run-scoped buffer before spilling to an anonymous temporary file on disk.
 const MAX_IN_MEMORY_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 
@@ -139,25 +139,36 @@ pub(crate) fn is_trace_file(path: &Path) -> bool {
 }
 
 pub(crate) fn is_compressed(path: &Path) -> bool {
-    path.extension().is_some_and(|extension| extension == "zst")
+    path.extension()
+        .is_some_and(|extension| extension == "zst" || extension == "zstd")
         && path
             .with_extension("")
             .extension()
             .is_some_and(|extension| extension == "jsonl")
 }
 
-pub(crate) fn alternate_encoding(path: &Path) -> PathBuf {
-    if is_compressed(path) {
+/// Sibling locators for the same decoded stream, irrespective of compression
+/// suffix. Publication still verifies the complete indexed prefix before reuse.
+pub(crate) fn alternate_encodings(path: &Path) -> Vec<PathBuf> {
+    let plain = if is_compressed(path) {
         path.with_extension("")
     } else {
-        path.with_extension("jsonl.zst")
-    }
+        path.to_owned()
+    };
+    [
+        plain.clone(),
+        plain.with_extension("jsonl.zst"),
+        plain.with_extension("jsonl.zstd"),
+    ]
+    .into_iter()
+    .filter(|candidate| candidate.as_path() != path)
+    .collect()
 }
 
 /// Seekable decoded view of one Source during indexing.
 ///
 /// Plain `.jsonl` files stay file-backed with zero copying. Compressed
-/// `.jsonl.zst` archives decode into the caller's reusable buffer up to
+/// Zstandard archives decode into the caller's reusable buffer up to
 /// [`MAX_IN_MEMORY_DECOMPRESSED_BYTES`] to avoid temporary-file write/read I/O,
 /// spilling transparently to an anonymous temporary file for larger archives so
 /// memory remains strictly bounded.

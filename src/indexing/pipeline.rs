@@ -26,7 +26,7 @@ use super::telemetry::{IndexPhase, IndexTelemetry, PersistTable};
 use crate::adapters::adapter::{AdapterKind, Projector, record_facts};
 use crate::adapters::projection::{RecordFacts, SessionProjection};
 use crate::ingest::source::{
-    IndexingSource, READ_BUFFER_BYTES, RecordReadInto, alternate_encoding, is_compressed,
+    IndexingSource, READ_BUFFER_BYTES, RecordReadInto, alternate_encodings, is_compressed,
     open_for_indexing, prefix_hasher, read_bounded_record_into,
 };
 use crate::interface::output::SourceIndexResult;
@@ -60,9 +60,9 @@ pub(super) fn is_pipeline_eligible(
     if existing_sources.contains_key(path.as_ref()) {
         return false;
     }
-    let alternate = alternate_encoding(&file.path);
-    let alternate_str = alternate.to_string_lossy();
-    !existing_sources.contains_key(alternate_str.as_ref())
+    alternate_encodings(&file.path)
+        .iter()
+        .all(|path| !existing_sources.contains_key(path.to_string_lossy().as_ref()))
 }
 
 pub(super) fn index_files_pipelined(
@@ -229,9 +229,9 @@ fn open_and_detect_new_source<'a>(
         canonical,
         options.max_record_bytes.max(MAX_ADAPTER_DETECTION_BYTES),
     )?;
-    if is_compressed(canonical) && adapter != AdapterKind::Codex {
+    if is_compressed(canonical) && !matches!(adapter, AdapterKind::Codex | AdapterKind::Dsh) {
         return Err(UnrecognizedSource(format!(
-            "{}: Zstandard input is supported for Codex traces",
+            "{}: Zstandard input is supported for Codex and DSH traces",
             canonical.display()
         ))
         .into());

@@ -35,7 +35,7 @@ path = "/absolute/path/to/.codex/sessions"
 path = "/work/selected-traces"
 ```
 
-Roots added by `--discover` carry the diagnostic labels `codex`, `pi`, `claude`, or `antigravity`.
+Roots added by `--discover` carry the diagnostic labels `codex`, `pi`, `claude`, `antigravity`, or `dsh`.
 
 `config init` refuses to overwrite an existing file. Before indexing, inspect the resolved database, origins, initial policy, and root paths, then run the read-only root and database-path preflight:
 
@@ -62,7 +62,7 @@ To index only particular files or directories, pass them explicitly. Positional 
 trace-index index sync /path/to/one.jsonl /path/to/session-directory
 ```
 
-`config init --discover` includes `~/.gemini/antigravity-cli/brain` when present; on an existing configuration, add that root or pass it as a positional path to opt in to Antigravity CLI history. Format 2, Format 3, and Format 4 databases remain readable in place but cannot be synchronized by this release (`config check` emits a `database_format_upgrade_required` warning when an existing database uses an older format). Select a new Format 5 database with `--db` (or update `database` in `config.toml`), supply the available roots you want to index, and if `index watch` is installed, reinstall it against the new database. Keep existing older databases if they contain history whose original Sources are unavailable.
+`config init --discover` includes `~/.gemini/antigravity-cli/brain` and `~/.dsh/sessions` when present; on an existing configuration, add the relevant roots or pass them as positional paths to opt in to the corresponding Runtime history. Format 2, Format 3, and Format 4 databases remain readable in place but cannot be synchronized by this release (`config check` emits a `database_format_upgrade_required` warning when an existing database uses an older format). Select a new Format 5 database with `--db` (or update `database` in `config.toml`), supply the available roots you want to index, and if `index watch` is installed, reinstall it against the new database. Keep existing older databases if they contain history whose original Sources are unavailable.
 
 Synchronization is the only operation that updates the index. `schema`, `query`, `record`, and `asset` commands never refresh it implicitly.
 

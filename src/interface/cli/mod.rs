@@ -497,8 +497,10 @@ enum ConfigCommand {
         #[arg(long, value_name = "PATH")]
         root: Vec<PathBuf>,
 
-        /// Add standard Codex, Pi, Claude Code, and Antigravity CLI roots that currently exist.
-        #[arg(long)]
+        #[arg(
+            long,
+            help = "Add standard Codex, Pi, Claude Code, Antigravity CLI, and DeepSeek Harness (DSH) roots that currently exist"
+        )]
         discover: bool,
     },
 
@@ -552,7 +554,7 @@ enum WatchCommand {
 
 #[derive(Debug, Args)]
 struct WatchRunArgs {
-    /// Trace JSONL files, compressed Codex .jsonl.zst files, or directories to watch instead of configured roots.
+    /// Trace JSONL files, compressed Codex .jsonl.zst or DSH .jsonl.zstd files, or directories to watch instead of configured roots.
     paths: Vec<PathBuf>,
 
     /// Quiet window in milliseconds after the last file write before syncing.
@@ -624,7 +626,7 @@ struct WatchInstallArgs {
 #[derive(Debug, Args)]
 #[command(after_help = INDEX_SYNC_AFTER_HELP)]
 struct IndexSyncArgs {
-    /// Trace JSONL files, compressed Codex .jsonl.zst files, or directories to index recursively.
+    /// Trace JSONL files, compressed Codex .jsonl.zst or DSH .jsonl.zstd files, or directories to index recursively.
     paths: Vec<PathBuf>,
 
     /// Rebuild matching sources even when their indexed prefix is unchanged.
@@ -973,7 +975,7 @@ enum SessionCommand {
 
 #[derive(Debug, Args)]
 struct MetadataTarget {
-    /// Runtime owning the native identity: codex, pi, claude or antigravity
+    /// Runtime owning the native identity: codex, pi, claude, antigravity or dsh
     #[arg(long)]
     runtime: String,
     /// Stable Runtime-native Session id; not the index-local integer `session_id`
