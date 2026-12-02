@@ -793,6 +793,13 @@ impl DshProjector {
     }
 
     fn result(&mut self, seq: u64, value: &Value) {
+        // Surface replacements (e.g. `compaction/prune` rewriting an earlier
+        // `tool/result` for the model view) are not new tool executions; the
+        // physical Record remains indexed while the append-origin Item remains
+        // the canonical transcript fact.
+        if is_surface_replacement(value) {
+            return;
+        }
         let data = &value["data"];
         let message = &data["message"];
         let Some(call_id) = message["toolCallId"]
@@ -955,10 +962,15 @@ fn normalize_usage(value: &Value) -> Option<crate::domain::Usage> {
     )
 }
 
+fn is_surface_replacement(value: &Value) -> bool {
+    value["surfaceOp"]["op"].as_str() == Some("replace")
+}
+
 /// Extracts established terminal status markers appended by DSH's `bash` and
-/// `pwsh` tools. Walks contiguous trailing bracketed marker lines so stacked
-/// markers (e.g. sandbox denial + timeout + signal, or timeout + exit code) are
-/// all observed without matching ordinary command stdout.
+/// `pwsh` tools (including persistent-shell variants). Walks contiguous
+/// trailing bracketed marker lines so stacked markers (e.g. sandbox denial +
+/// timeout + signal, or timeout + exit code) are all observed without matching
+/// ordinary command stdout.
 fn shell_status_markers(text: &str) -> (Option<i64>, bool) {
     let mut exit_code = None;
     let mut abnormal = false;
@@ -967,13 +979,19 @@ fn shell_status_markers(text: &str) -> (Option<i64>, bool) {
         let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
             break;
         };
-        if let Some(code) = inner.strip_prefix("exit code: ")
+        if let Some(code) = inner
+            .strip_prefix("exit code: ")
+            .or_else(|| inner.strip_prefix("Command finished with exit code "))
+            .or_else(|| inner.strip_prefix("shell exited: code "))
             && !code.is_empty()
             && code.bytes().all(|b| b.is_ascii_digit())
             && let Ok(parsed) = code.parse::<i64>()
         {
             exit_code = Some(parsed);
-        } else if inner.starts_with("timed out after ") || inner.starts_with("killed by signal: ") {
+        } else if inner.starts_with("timed out after ")
+            || inner.starts_with("killed by signal: ")
+            || inner.starts_with("shell killed by signal: ")
+        {
             abnormal = true;
         }
     }
