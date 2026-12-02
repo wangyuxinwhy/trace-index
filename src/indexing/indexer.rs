@@ -373,9 +373,14 @@ fn open_source_for_sync<'a>(
         canonical,
         options.max_record_bytes.max(MAX_ADAPTER_DETECTION_BYTES),
     )?;
-    if is_compressed(canonical) && !matches!(adapter, AdapterKind::Codex | AdapterKind::Dsh) {
+    if is_compressed(canonical)
+        && !matches!(
+            adapter,
+            AdapterKind::Codex | AdapterKind::Dsh | AdapterKind::Traex
+        )
+    {
         return Err(UnrecognizedSource(format!(
-            "{}: Zstandard input is supported for Codex and DSH traces",
+            "{}: Zstandard input is supported for Codex, DSH, and TraeX traces",
             canonical.display()
         ))
         .into());
@@ -527,8 +532,9 @@ pub(super) fn index_source(
     let file_size = discovered.file_size;
     let file_modified_ns = discovered.modified_ns;
 
-    // Decided before the file is opened. Size and modification time settle
-    // whether anything happened; `--rebuild` re-reads and re-detects.
+    // File metadata only proves an unchanged Source when its Runtime was
+    // classified by the current detection rules. Older checkpoints must first
+    // pass detection even when the physical bytes have not changed.
     let owned_existing;
     let existing_before: Option<&SourceState> = if let Some(states) = existing_sources {
         states.get(&path_string)
@@ -538,6 +544,7 @@ pub(super) fn index_source(
     };
     if let Some(existing) = existing_before
         && !options.rebuild
+        && existing.adapter_revision == AdapterKind::DETECTION_REVISION
         && existing.file_size == file_size
         && existing.complete
         && existing.modified_ns == file_modified_ns
@@ -711,6 +718,7 @@ fn source_state_matches_snapshot(current: Option<&SourceState>, expected: &Sourc
     current.is_some_and(|state| {
         state.id == expected.id
             && state.adapter == expected.adapter
+            && state.adapter_revision == expected.adapter_revision
             && state.indexed_bytes == expected.indexed_bytes
             && state.indexed_lines == expected.indexed_lines
             && state.indexed_fingerprint == expected.indexed_fingerprint
@@ -1587,7 +1595,7 @@ fn update_unchanged_source_locator(
     transaction.execute(
         "UPDATE trace_sources
             SET path = ?2, file_size = ?3, modified_ns = ?4, status = ?5,
-                last_error = NULL, updated_at = CURRENT_TIMESTAMP
+                last_error = NULL, updated_at = CURRENT_TIMESTAMP, adapter_revision = ?6
           WHERE id = ?1",
         params![
             source_id,
@@ -1595,6 +1603,7 @@ fn update_unchanged_source_locator(
             to_sql_i64(file_size, "file size")?,
             file_modified_ns,
             source_status(incomplete_tail),
+            AdapterKind::DETECTION_REVISION,
         ],
     )?;
     Ok(())
@@ -1620,7 +1629,8 @@ fn finalize_source_row(
             "UPDATE trace_sources
                 SET adapter = ?2, file_size = ?3, modified_ns = ?4, indexed_bytes = ?5,
                     indexed_lines = ?6, indexed_fingerprint = ?7,
-                    status = ?8, last_error = NULL, updated_at = CURRENT_TIMESTAMP
+                    status = ?8, last_error = NULL, updated_at = CURRENT_TIMESTAMP,
+                    adapter_revision = ?9
               WHERE id = ?1",
             params![
                 source_id,
@@ -1631,6 +1641,7 @@ fn finalize_source_row(
                 to_sql_i64(line_count, "indexed lines")?,
                 fingerprint,
                 source_status(incomplete_tail),
+                AdapterKind::DETECTION_REVISION,
             ],
         )
         .context("failed to update source state")?;
@@ -1781,7 +1792,12 @@ fn encoding_source_state(
     locator: &str,
 ) -> Result<(Option<SourceState>, bool)> {
     let state = source_state(transaction, locator)?;
-    if state.is_some() || !matches!(adapter, AdapterKind::Codex | AdapterKind::Dsh) {
+    if state.is_some()
+        || !matches!(
+            adapter,
+            AdapterKind::Codex | AdapterKind::Dsh | AdapterKind::Traex
+        )
+    {
         return Ok((state, false));
     }
     let mut alternate = None;

@@ -34,7 +34,8 @@ CREATE TABLE trace_sources (
     status              TEXT    NOT NULL DEFAULT 'new',
     last_error          TEXT,
     updated_at          TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    CHECK (adapter IN ('codex', 'claude', 'pi', 'antigravity', 'dsh'))
+    adapter_revision    INTEGER NOT NULL DEFAULT 0,
+    CHECK (adapter IN ('codex', 'claude', 'pi', 'antigravity', 'dsh', 'traex', 'workbuddy'))
 );
 
 CREATE TABLE trace_records (
@@ -59,7 +60,7 @@ CREATE TABLE domain_sessions (
     runtime             TEXT    NOT NULL,
     native_id           TEXT    NOT NULL,
     UNIQUE(runtime, native_id),
-    CHECK (runtime IN ('codex', 'claude', 'pi', 'antigravity', 'dsh'))
+    CHECK (runtime IN ('codex', 'claude', 'pi', 'antigravity', 'dsh', 'traex', 'workbuddy'))
 );
 
 -- Relational storage for Session.source_ids and the Session facts contributed
@@ -159,7 +160,7 @@ CREATE TABLE item_session_links (
     target_runtime   TEXT NOT NULL,
     target_native_id TEXT NOT NULL,
     json_member      TEXT NOT NULL,
-    CHECK (target_runtime IN ('codex', 'claude', 'pi', 'antigravity', 'dsh')),
+    CHECK (target_runtime IN ('codex', 'claude', 'pi', 'antigravity', 'dsh', 'traex', 'workbuddy')),
     CHECK (json_member IN ('child_session_id', 'subagent_session_id', 'source_session_id'))
 );
 

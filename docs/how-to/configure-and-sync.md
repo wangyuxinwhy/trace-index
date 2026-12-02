@@ -35,7 +35,7 @@ path = "/absolute/path/to/.codex/sessions"
 path = "/work/selected-traces"
 ```
 
-Roots added by `--discover` carry the diagnostic labels `codex`, `pi`, `claude`, `antigravity`, or `dsh`.
+Roots added by `--discover` carry diagnostic labels for their native directories. See [Supported Trace Formats](../reference/supported-traces.md) for Runtime keys, paths, and coverage.
 
 `config init` refuses to overwrite an existing file. Before indexing, inspect the resolved database, origins, initial policy, and root paths, then run the read-only root and database-path preflight:
 
@@ -46,7 +46,7 @@ trace-index config check
 
 Relative paths are resolved against the configuration file's directory. `~` expands to the current user's home directory.
 
-The root label is diagnostic only. Trace Index detects each Source using Runtime evidence. Antigravity CLI detection also uses its native transcript path.
+The root label is diagnostic only. Trace Index detects each Source using Runtime evidence. Some overlapping formats also use their native paths to distinguish the Runtime; see [Supported Trace Formats](../reference/supported-traces.md).
 
 ## Synchronize configured or one-off paths
 

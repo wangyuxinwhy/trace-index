@@ -2,6 +2,14 @@
 
 All notable public changes to Trace Index are documented here.
 
+## [Unreleased]
+
+### Added
+
+- Add the `workbuddy` Runtime for WorkBuddy / CodeBuddy Responses-style JSONL traces, with Session titles, separated user-query context, reasoning, tool calls and correlated outputs, shell structure, and explicit default-root discovery. Final-answer fallback is heuristic; message completion does not imply an outer Loop outcome.
+- Add the `traex` Runtime for Codex-compatible TraeX rollouts and appended history mutations, including native-root discovery and compressed Sources.
+- Extend the additive Format 5 Runtime-constraint upgrade to both Runtimes while preserving existing evidence identities.
+
 ## [0.7.0] - 2026-11-30
 
 ### Added

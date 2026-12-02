@@ -167,6 +167,7 @@ mod tests {
         connection
             .execute_batch(
                 "PRAGMA user_version=5;
+                 ALTER TABLE trace_sources DROP COLUMN adapter_revision;
                  INSERT INTO trace_sources(id,adapter,path) VALUES(11,'codex','/legacy.jsonl');
                  INSERT INTO trace_records(id,source_id,seq,byte_offset,byte_length,raw_hash,parse_status)
                      VALUES(22,11,0,0,1,'fingerprint','ok');
@@ -186,7 +187,12 @@ mod tests {
 
     #[test]
     fn writer_upgrades_legacy_checks_and_preserves_ids_foreign_keys_and_triggers() {
-        for omitted in [&["dsh"][..], &["antigravity", "dsh"][..]] {
+        for omitted in [
+            &["dsh"][..],
+            &["antigravity", "dsh"][..],
+            &["traex", "workbuddy"][..],
+            &["workbuddy"][..],
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("legacy.sqlite");
             drop(legacy(&path, omitted));
@@ -205,6 +211,15 @@ mod tests {
 
             let writer = Store::open(&path).unwrap();
             let db = writer.connection();
+            assert_eq!(
+                db.query_row(
+                    "SELECT adapter_revision FROM trace_sources WHERE id=11",
+                    [],
+                    |r| r.get::<_, u32>(0)
+                )
+                .unwrap(),
+                0
+            );
             assert_eq!(
                 db.query_row("SELECT record_id FROM records", [], |r| r.get::<_, i64>(0))
                     .unwrap(),
@@ -234,6 +249,7 @@ mod tests {
                  INSERT INTO trace_sources(adapter,path) VALUES('dsh','/new.jsonl.zstd');",
             )
             .unwrap();
+            assert_all_runtime_constraints(db);
             assert_eq!(
                 db.query_row(
                     "SELECT json_extract(semantic,'$.value.child_session_id') FROM items WHERE item_id=55",
@@ -268,6 +284,25 @@ mod tests {
                     .unwrap(),
                 5
             );
+        }
+    }
+
+    fn assert_all_runtime_constraints(db: &Connection) {
+        for runtime in AdapterKind::ALL_NAMES {
+            db.execute_batch("SAVEPOINT runtime_probe").unwrap();
+            db.execute(
+                "INSERT INTO domain_sessions(runtime,native_id) VALUES(?1,'new-runtime')",
+                [runtime],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO trace_sources(adapter,path) VALUES(?1,?2)",
+                [*runtime, &format!("/{runtime}.jsonl")],
+            )
+            .unwrap();
+            db.execute("INSERT OR REPLACE INTO item_session_links(item_id,target_runtime,target_native_id,json_member) VALUES(55,?1,'new-runtime','source_session_id')", [runtime]).unwrap();
+            db.execute_batch("ROLLBACK TO runtime_probe; RELEASE runtime_probe")
+                .unwrap();
         }
     }
 
