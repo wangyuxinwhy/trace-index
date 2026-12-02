@@ -2,7 +2,7 @@
 name = "search-items"
 description = "Full-text search candidate items with match-centered bounded previews (FTS excludes agent.tool_call, agent.tool_call.shell, and tool.output; verify exact literals)"
 min_format = 4
-default_limit = 50
+default_limit = 15
 
 [params.query]
 type = "string"
@@ -11,7 +11,7 @@ description = "Search terms passed to search_query()"
 
 [params.session]
 type = "session_ref"
-description = "Filter to one session (id:<n>, native:<id>, <runtime>:<id>, or unambiguous id / >=8-char native_id prefix)"
+description = "Filter to one session (id:<n>, native:<id>, <runtime>:<id>, or unambiguous id / >=8-char native_id prefix; omits repeated runtime/native_id columns)"
 
 [params.exclude_session]
 type = "session_ref"
@@ -51,7 +51,7 @@ description = "Include physical record_ids column on returned candidate rows"
 
 [params.max_chars]
 type = "int"
-default = 300
+default = 200
 min = 1
 max = 65536
 description = "Maximum Unicode characters returned in preview (inclusive of ellipsis markers)"
@@ -106,10 +106,13 @@ WITH matched AS (
 SELECT
     m.candidate_item_id,
     m.session_id,
+-- #if !session
     s.runtime,
     s.native_id,
+-- #endif
     m.loop_id,
     m.occurred_at,
+    strftime('%Y-%m-%dT%H:%M:%SZ', m.occurred_at / 1000, 'unixepoch') AS occurred_utc,
     m.role,
     m.evidence_strength,
 -- #if include_provenance
@@ -122,7 +125,9 @@ SELECT
     search_snippet(b.text, :query, :max_chars) AS preview
 -- #endif
 FROM matched AS m
+-- #if !session
 CROSS JOIN sessions AS s ON s.session_id = m.session_id
+-- #endif
 LEFT JOIN blobs AS b ON b.blob_id = m.blob_id
 -- #if contains
 WHERE instr(lower(COALESCE(b.text, '')), lower(:contains)) > 0

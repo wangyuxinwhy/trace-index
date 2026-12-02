@@ -37,6 +37,7 @@ pub(crate) enum ListItemType {
     String,
     SemanticRole,
     SearchableSemanticRole,
+    ItemRef,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -264,6 +265,11 @@ fn validate_param_spec(name: &str, spec: &ParamSpec, origin_label: &str) -> Resu
         bail!("{origin_label}: parameter {name:?} has min ({min}) > max ({max})");
     }
     if spec.kind == ParamType::Enum {
+        if spec.item_type == Some(ListItemType::ItemRef) {
+            bail!(
+                "{origin_label}: enum parameter {name:?} does not support item_type = \"item_ref\"; use type = \"list\""
+            );
+        }
         if matches!(
             spec.item_type,
             Some(ListItemType::SemanticRole | ListItemType::SearchableSemanticRole)

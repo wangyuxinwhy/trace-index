@@ -996,6 +996,49 @@ fn removed_flat_commands_and_legacy_relations_are_not_resurrected() {
 }
 
 #[test]
+fn query_run_accepts_sql_flag_and_piped_stdin() {
+    let directory = tempdir().expect("temporary directory");
+    let (database, _, _) = index_fixture(directory.path(), "hello world");
+
+    let sql_flag_out = compact_json(&run(&[
+        "--db",
+        path_text(&database),
+        "query",
+        "run",
+        "--sql",
+        "SELECT 1 AS ok",
+    ]));
+    assert_eq!(sql_flag_out["data"]["rows"][0]["ok"], 1);
+
+    let mut piped_child = Command::new(env!("CARGO_BIN_EXE_trace-index"))
+        .args(["--db", path_text(&database), "query", "run"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn query run with piped stdin");
+    piped_child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"SELECT 2 AS piped\n")
+        .expect("write sql to piped stdin");
+    let piped_out = compact_json(&piped_child.wait_with_output().expect("wait piped child"));
+    assert_eq!(piped_out["data"]["rows"][0]["piped"], 2);
+
+    let conflict = run(&[
+        "--db",
+        path_text(&database),
+        "query",
+        "run",
+        "--sql",
+        "SELECT 1",
+        "SELECT 2",
+    ]);
+    assert_eq!(conflict.status.code(), Some(2));
+}
+
+#[test]
 fn error_recovery_hints_point_to_public_contract_discovery() {
     let directory = tempdir().expect("temporary directory");
     let (database, _, _) = index_fixture(directory.path(), "hello world");
@@ -1005,14 +1048,30 @@ fn error_recovery_hints_point_to_public_contract_discovery() {
         path_text(&database),
         "query",
         "run",
-        "--sql",
+        "--bogus",
         "SELECT 1",
     ]);
     assert_eq!(unknown_flag.status.code(), Some(2));
     assert!(unknown_flag.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&unknown_flag.stderr);
-    assert!(stderr.contains("positional argument, '--stdin', or '--file <PATH>'"));
+    assert!(stderr.contains("positional argument, '--sql <SQL>', '--stdin'"));
     assert!(stderr.contains("trace-index query run --help"));
+
+    let bad_format = run(&[
+        "--db",
+        path_text(&database),
+        "index",
+        "status",
+        "--format",
+        "tsv",
+    ]);
+    assert_eq!(bad_format.status.code(), Some(2));
+    assert!(bad_format.stdout.is_empty());
+    let bad_format_err = String::from_utf8_lossy(&bad_format.stderr);
+    assert!(
+        bad_format_err.contains("only 'query run' and 'query template run' accept '--format'"),
+        "stderr: {bad_format_err}"
+    );
 
     for bad_cli in [
         vec!["docs", "list", "--bad"],
@@ -1026,14 +1085,18 @@ fn error_recovery_hints_point_to_public_contract_discovery() {
         assert!(!stderr.contains("pass SQL as a positional argument"));
     }
 
-    for missing_sql in [
-        "SELECT nonexistent_col FROM sessions",
-        "SELECT * FROM nonexistent_relation",
+    for (missing_sql, expected_inline) in [
+        ("SELECT nonexistent_col FROM sessions", "working_directory"),
+        (
+            "SELECT * FROM nonexistent_relation",
+            "available public relations:",
+        ),
     ] {
         let output = run(&["--db", path_text(&database), "query", "run", missing_sql]);
         assert!(!output.status.success());
         assert!(output.stdout.is_empty());
         let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected_inline), "stderr: {stderr}");
         assert!(stderr.contains("trace-index schema list"));
         assert!(stderr.contains("trace-index schema get <RELATION> --compact"));
     }
@@ -1247,9 +1310,12 @@ fn query_templates_and_parameterized_query_run_work_end_to_end() {
         .collect();
     for expected in [
         "item-context",
+        "read-items",
         "recent-sessions",
         "search-items",
         "search-sessions",
+        "search-tool-outputs",
+        "session-loops",
         "session-transcript",
         "shell-calls",
     ] {

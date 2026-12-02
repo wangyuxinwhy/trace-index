@@ -12,7 +12,7 @@ description = "Anchor items.item_id (must exist)"
 
 [params.window]
 type = "int"
-default = 6
+default = 4
 min = 0
 max = 50
 description = "Number of items before and after the anchor to include (up to 2*window+1 rows)"
@@ -29,7 +29,7 @@ description = "Include runtime, native_id, working_directory, and physical recor
 
 [params.max_chars]
 type = "int"
-default = 800
+default = 400
 min = 1
 max = 65536
 description = "Maximum characters returned in preview"
@@ -78,6 +78,7 @@ SELECT
     t.session_position,
     t.loop_position,
     t.occurred_at,
+    strftime('%Y-%m-%dT%H:%M:%SZ', t.occurred_at / 1000, 'unixepoch') AS occurred_utc,
     json_extract(t.semantic, '$.role') AS role,
     json_extract(t.semantic, '$.evidence_strength') AS evidence_strength,
 -- #if include_provenance

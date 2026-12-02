@@ -42,12 +42,15 @@ You can also add reusable custom `.sql` templates under `<config_dir>/templates/
 
 Key built-in template defaults:
 - `recent-sessions` sorts by latest item activity (`last_occurred_at`, falling back to `created_at`), and `since` / `until` filter item activity (`items.occurred_at`) so long-lived sessions and runtimes without `created_at` remain discoverable.
+- `search-tool-outputs` searches or inspects `tool.output` items (which are intentionally excluded from `item_search` FTS) paired with their calling tool metadata (`call_item_id`, `tool_name`, `command_or_args`, `exit_code`, `failed`, `runtime_truncated`) and match-centered previews.
+- `session-loops` maps a session's loops in canonical order with UTC start timestamp, item/tool/failure counts, outcome, model, and bounded `human.request` / `agent.final_answer` previews before expanding full transcripts (omits session-level items without a `loop_id`).
 - `session-transcript` defaults to the conversation spine (excluding `runtime.*`, `agent.reasoning`, tools, and provenance columns unless enabled via `include_runtime`, `include_reasoning`, `include_tools`, `include_provenance`, or explicit `roles`) and supports `since` / `until` time-window filtering.
-- `search-items`, `session-transcript`, and `item-context` accept `-p include_provenance=true` when physical `record_ids` (and full session identity columns on single-session templates) are needed.
+- `read-items` reads bounded or offset-paged verbatim text (`offset`, `max_chars`) and full metadata (`full_bytes`, `published_bytes`, `text_chars`, `returned_chars`) for specific verified `item_ids` without dumping surrounding transcript ranges.
+- `search-items`, `search-tool-outputs`, `session-transcript`, `item-context`, and `read-items` accept `-p include_provenance=true` when physical `record_ids` (and session/directory metadata on `session-transcript`, `item-context`, and `read-items`) are needed. When `-p session` is passed to `search-items` or `search-tool-outputs`, repeated `runtime`/`native_id` columns are omitted because the target session is already fixed.
 
 ## Run custom parameterized SQL
 
-Run one bounded, read-only SQL statement (pass `--format tsv` for tab-separated rows on stdout; incompleteness and cell-truncation notices are written to stderr only when a bound is hit):
+Run one bounded, read-only SQL statement via positional `<SQL>`, `--sql <SQL>`, `--file <PATH>`, `--stdin`, or piped stdin (pass `--format tsv` for tab-separated rows on stdout; incompleteness and cell-truncation notices are written to stderr only when a bound is hit):
 
 ```bash
 trace-index query run \

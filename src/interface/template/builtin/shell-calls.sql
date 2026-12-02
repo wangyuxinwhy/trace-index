@@ -43,6 +43,7 @@ SELECT
     s.native_id,
     call.loop_id,
     call.occurred_at,
+    strftime('%Y-%m-%dT%H:%M:%SZ', call.occurred_at / 1000, 'unixepoch') AS occurred_utc,
     json_extract(call.semantic, '$.value.tool_name') AS tool_name,
     json_array_length(call.semantic, '$.value.shell_fragments') AS fragment_count,
     CASE

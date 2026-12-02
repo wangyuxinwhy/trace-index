@@ -18,7 +18,7 @@ When writing custom SQL, choose the search plan from the query shape and the sco
 
 - For words, underscore-delimited segments, split code identifiers (`camelCase` / `snake_case`), multi-word queries, 2+ character CJK terms, trailing `prefix*` lookups (≥4 ASCII characters), or `bm25(item_search)` ranking, retrieve candidates from `item_search(search_query('...'))`. On Format 5+, queries reading `item_search` must call `search_query(...)`.
 - For a selective Session, project, role, or time range — or single-character or punctuation-only literals — narrow Items first and then join only their referenced Blobs.
-- Tool output is not in `item_search`; select `tool.output` Items, join their text Blob, and scan that smaller set.
+- Tool output is not in `item_search`; use the built-in `search-tool-outputs` template (`-p query=...`, `-p failed_only=true`, `-p tool_name=...`, `-p session=...`), or select `tool.output` Items, join their text Blob, and scan that smaller set.
 - Queries that do not read text should never join `blobs`.
 
 ## Recover a topic from an imprecise memory
