@@ -2,29 +2,31 @@
 
 All notable public changes to Trace Index are documented here.
 
-## [Unreleased]
+## [0.8.0] - 2026-12-02
 
 ### Added
 
-- Add three built-in SQL templates for common investigation workflows:
+- Add three built-in SQL templates for common investigation workflows (`PR #50`):
   - `search-tool-outputs`: search or inspect FTS-excluded `tool.output` items paired with calling tool metadata, command/args preview, exit status, and match-centered snippets.
   - `session-loops`: outline a session's loops in canonical order with UTC start timestamps, item/tool/failure counts, outcome, model, and request/final-answer previews (zero `USE TEMP B-TREE` sorts).
   - `read-items`: read bounded or character-paged verbatim text and byte/char length metadata for up to 200 verified `item_ids` (introducing the `item_ref` list item type).
-- Add `query run --sql <SQL>` alias, automatic piped stdin reading when no SQL input flag/positional argument is provided, and inline `PUBLIC_RELATIONS` column/relation hints on SQLite `no such column:` / `no such table:` errors.
-- Add human-readable UTC timestamp columns (`occurred_utc`, `last_utc`, `started_utc`) alongside raw epoch-millisecond columns across all time-bearing built-in templates.
-- Add the `workbuddy` Runtime for WorkBuddy / CodeBuddy Responses-style JSONL traces, with Session titles, separated user-query context, reasoning, tool calls and correlated outputs, shell structure, and explicit default-root discovery. Final-answer fallback is heuristic; message completion does not imply an outer Loop outcome.
-- Add the `traex` Runtime for Codex-compatible TraeX rollouts and appended history mutations, including native-root discovery and compressed Sources.
-- Extend the additive Format 5 Runtime-constraint upgrade to both Runtimes while preserving existing evidence identities.
+- Add `query run --sql <SQL>` alias, automatic piped stdin reading when no SQL input flag/positional argument is provided, and inline `PUBLIC_RELATIONS` column/relation hints on SQLite `no such column:` / `no such table:` errors (`PR #50`).
+- Add human-readable UTC timestamp columns (`occurred_utc`, `last_utc`, `started_utc`) alongside raw epoch-millisecond columns across all time-bearing built-in templates (`PR #50`).
+- Add the `dsh` Runtime for DeepSeek Harness v4 plain and Zstandard-compressed (`.jsonl.zstd`) session logs, including turn/loop boundaries, shell markers, subagent delegation links, and compaction deduplication (`PR #48`).
+- Add the `workbuddy` Runtime for WorkBuddy / CodeBuddy Responses-style JSONL traces, with Session titles, separated user-query context, reasoning, tool calls and correlated outputs, shell structure, and explicit default-root discovery (`PR #49`). Final-answer fallback is heuristic; message completion does not imply an outer Loop outcome.
+- Add the `traex` Runtime for Codex-compatible TraeX rollouts and appended history mutations, including native-root discovery and compressed Sources (`PR #49`).
+- Extend the additive Format 5 Runtime-constraint upgrade to `dsh`, `traex`, and `workbuddy` with per-Source `adapter_revision` automatic re-detection while preserving existing evidence identities (`PR #48`, `PR #49`).
 
 ### Changed
 
-- Unify Agent bootstrap guidance onto `trace-index --help` (Option A progressive disclosure): trim `.agents/skills/trace-index/SKILL.md` to a ~1.7 KB version-matched entry point and add exact public relation column summaries (verified against `PUBLIC_RELATIONS` and `SEMANTIC_ROLES` in tests) to `ROOT_AFTER_HELP`.
-- Tighten default scan budgets across built-in templates (`search-items`: 15×200, `session-transcript`: 40×400, `item-context`: window=4×400) and omit repeated `runtime`/`native_id` columns on single-session `search-items` and `search-tool-outputs` queries while keeping the uniform 64 KiB output budget.
-- Clarify FTS exclusion and short/punctuation-split literal hints (`search-tool-outputs`, `search-items -p query='<word>' -p contains='<literal>'`) and fix the `--format` CLI error hint to reflect `docs get --output json|markdown`.
+- Unify Agent bootstrap guidance onto `trace-index --help` (Option A progressive disclosure, `PR #50`): trim `.agents/skills/trace-index/SKILL.md` to a ~1.7 KB version-matched entry point and add exact public relation column summaries (verified against `PUBLIC_RELATIONS` and `SEMANTIC_ROLES` in tests) to `ROOT_AFTER_HELP`.
+- Tighten default scan budgets across built-in templates (`search-items`: 15×200, `session-transcript`: 40×400, `item-context`: window=4×400) and omit repeated `runtime`/`native_id` columns on single-session `search-items` and `search-tool-outputs` queries while keeping the uniform 64 KiB output budget (`PR #50`).
+- Clarify FTS exclusion and short/punctuation-split literal hints (`search-tool-outputs`, `search-items -p query='<word>' -p contains='<literal>'`) and fix the `--format` CLI error hint to reflect `docs get --output json|markdown` (`PR #50`).
 
 ### Fixed
 
-- Deduplicate DSH v4 `tool/result` surface replacements (`surfaceOp: { op: "replace", ... }`, emitted by `compaction/prune`) so pruned model-view copies remain physical `records` without projecting duplicate `tool.output` items, and recognize DSH persistent-shell exit markers (`[Command finished with exit code N]`, `[shell exited: code N]`, `[shell killed by signal: ...]`).
+- Deduplicate DSH v4 `tool/result` surface replacements (`surfaceOp: { op: "replace", ... }`, emitted by `compaction/prune`) so pruned model-view copies remain physical `records` without projecting duplicate `tool.output` items, and recognize DSH persistent-shell exit markers (`[Command finished with exit code N]`, `[shell exited: code N]`, `[shell killed by signal: ...]`) (`PR #51`).
+- Add actionable WAL `-shm` sandbox diagnostics on read-only SQLite open failures (`PR #47`).
 
 ## [0.7.0] - 2026-11-30
 

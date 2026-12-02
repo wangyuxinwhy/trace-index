@@ -203,7 +203,7 @@ const UPDATE_AFTER_HELP: &str = r"Behavior:
 Examples:
   trace-index update --check
   trace-index update
-  trace-index update --version 0.7.0";
+  trace-index update --version 0.8.0";
 
 const DOCS_AFTER_HELP: &str = r"Behavior:
   Reads documentation bundled with this binary without loading configuration or
