@@ -1,4 +1,4 @@
-use std::io::{Read as _, Write as _};
+use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -185,7 +185,14 @@ fn cli_error_hint(error: &clap::Error) -> Option<&'static str> {
                 )
             } else if usage.contains("trace-index query run") {
                 Some(
-                    "pass SQL as a positional argument, '--stdin', or '--file <PATH>' (bind named parameters with '--params-json' or '-p key=value'; default stdout is compact JSON, or pass '--format tsv'; run 'trace-index query run --help' for exact flags).",
+                    "pass SQL as a positional argument, '--sql <SQL>', '--stdin' (or piped stdin), or '--file <PATH>' (bind named parameters with '--params-json' or '-p key=value'; default stdout is compact JSON, or pass '--format tsv'; run 'trace-index query run --help' for exact flags).",
+                )
+            } else if error
+                .get(ContextKind::InvalidArg)
+                .is_some_and(|arg| arg.to_string().starts_with("--format"))
+            {
+                Some(
+                    "only 'query run' and 'query template run' accept '--format'; other commands write compact JSON to stdout ('docs get' defaults to Markdown and accepts '--output json|markdown'). Run 'trace-index <noun> --help' for exact flags.",
                 )
             } else {
                 Some(
@@ -562,7 +569,7 @@ fn emit_query_output(
 }
 
 fn read_query_sql(args: &QueryRunArgs) -> Result<String> {
-    if let Some(sql) = &args.sql {
+    if let Some(sql) = args.sql.as_ref().or(args.sql_flag.as_ref()) {
         if sql.len() > MAX_SQL_INPUT_BYTES {
             bail!("inline SQL exceeds the {MAX_SQL_INPUT_BYTES}-byte input limit");
         }
@@ -587,7 +594,20 @@ fn read_query_sql(args: &QueryRunArgs) -> Result<String> {
         );
     }
 
-    unreachable!("clap requires exactly one SQL input")
+    if !std::io::stdin().is_terminal() {
+        let sql = read_bounded_utf8_input(
+            std::io::stdin().lock(),
+            "SQL from stdin",
+            MAX_SQL_INPUT_BYTES,
+        )?;
+        if !sql.trim().is_empty() {
+            return Ok(sql);
+        }
+    }
+
+    bail!(
+        "missing SQL input: pass a positional <SQL> argument, --sql <SQL>, --file <PATH>, --stdin, or pipe SQL on stdin"
+    )
 }
 
 fn read_bounded_utf8_input(

@@ -72,7 +72,8 @@ SELECT
     s.working_directory,
     h.candidate_items,
     h.first_occurred_at,
-    h.last_occurred_at
+    h.last_occurred_at,
+    strftime('%Y-%m-%dT%H:%M:%SZ', h.last_occurred_at / 1000, 'unixepoch') AS last_utc
 FROM hits AS h
 JOIN sessions AS s ON s.session_id = h.session_id
 WHERE s.session_id = h.session_id

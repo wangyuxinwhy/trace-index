@@ -586,7 +586,7 @@ mod tests {
             skill_sections
                 .sections
                 .iter()
-                .any(|s| s.heading == "Caller-owned Session metadata")
+                .any(|s| s.heading == "Entry point")
         );
     }
 

@@ -2,7 +2,7 @@
 name = "session-transcript"
 description = "Read one session timeline in canonical order (defaults to conversation spine; excludes runtime.*, reasoning, and tools unless enabled or roles is set; omits session/record provenance unless include_provenance=true; loop filters restrict to loop-attached items)"
 min_format = 2
-default_limit = 100
+default_limit = 40
 
 [params.session]
 type = "session_ref"
@@ -64,7 +64,7 @@ description = "Include runtime, native_id, and physical record_ids columns"
 
 [params.max_chars]
 type = "int"
-default = 600
+default = 400
 min = 1
 max = 65536
 description = "Maximum characters returned in content"
@@ -152,6 +152,7 @@ SELECT
     o.session_position,
     o.loop_position,
     o.occurred_at,
+    strftime('%Y-%m-%dT%H:%M:%SZ', o.occurred_at / 1000, 'unixepoch') AS occurred_utc,
     json_extract(o.semantic, '$.role') AS role,
     json_extract(o.semantic, '$.evidence_strength') AS evidence_strength,
 -- #if include_provenance

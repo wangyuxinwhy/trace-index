@@ -208,30 +208,27 @@ mod tests {
 
     /// Semantic roles are a public contract whose value shapes are explained
     /// manually. A new Rust variant must not ship without the canonical meaning
-    /// on the two discovery surfaces Agents actually read.
+    /// on the two discovery surfaces Agents actually read (`--help` and
+    /// `reference/public-schema.md`).
     #[test]
     fn agent_surfaces_explain_every_semantic_role() {
-        let surfaces = [
-            (
-                "docs/reference/public-schema.md",
-                read("docs/reference/public-schema.md"),
-            ),
-            (
-                ".agents/skills/trace-index/SKILL.md",
-                read(".agents/skills/trace-index/SKILL.md"),
-            ),
-        ];
+        let schema_doc = read("docs/reference/public-schema.md");
+        let root_help = crate::interface::cli::ROOT_AFTER_HELP;
         for role in SEMANTIC_ROLES {
-            for (path, markdown) in &surfaces {
-                assert!(
-                    markdown.lines().any(|line| {
-                        line.contains(&format!("`{}`", role.as_str()))
-                            && line.contains(role.meaning())
-                    }),
-                    "{path} does not explain `{}` with its canonical meaning",
-                    role.as_str()
-                );
-            }
+            assert!(
+                schema_doc.lines().any(|line| {
+                    line.contains(&format!("`{}`", role.as_str())) && line.contains(role.meaning())
+                }),
+                "docs/reference/public-schema.md does not explain `{}` with its canonical meaning",
+                role.as_str()
+            );
+            assert!(
+                root_help.lines().any(|line| {
+                    line.trim_start().starts_with(role.as_str()) && line.contains(role.meaning())
+                }),
+                "ROOT_AFTER_HELP does not explain `{}` with its canonical meaning",
+                role.as_str()
+            );
         }
     }
 
@@ -287,6 +284,41 @@ mod tests {
                 .body
                 .contains(env!("CARGO_PKG_VERSION"))
         );
+    }
+
+    #[test]
+    fn root_help_lists_every_public_relation_and_its_columns() {
+        let help = crate::interface::cli::ROOT_AFTER_HELP;
+        let columns_section = help
+            .split("Public columns (")
+            .nth(1)
+            .expect("ROOT_AFTER_HELP missing Public columns section");
+        for relation in super::PUBLIC_RELATIONS {
+            let expected_cols = relation
+                .columns
+                .iter()
+                .map(|col| col.name)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let line = columns_section
+                .lines()
+                .find(|line| {
+                    line.split_whitespace()
+                        .next()
+                        .is_some_and(|first| first == relation.name)
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "ROOT_AFTER_HELP Public columns missing relation `{}`",
+                        relation.name
+                    )
+                });
+            assert!(
+                line.ends_with(&expected_cols),
+                "ROOT_AFTER_HELP columns for `{}` drifted: got `{line}`, expected suffix `{expected_cols}`",
+                relation.name
+            );
+        }
     }
 
     #[test]

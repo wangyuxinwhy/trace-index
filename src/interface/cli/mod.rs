@@ -23,12 +23,15 @@ pub(crate) const ROOT_AFTER_HELP: &str = r"Start here (for Agents):
   trace-index schema list
 
   Built-in templates (* = required; run `query template show <NAME>` for full params/SQL):
-    recent-sessions     List recently active sessions (runtime, cwd, since, until)
-    search-sessions     FTS candidate hits aggregated by session (query*, runtime, exclude_session, cwd, roles, since, until, min_hits)
-    search-items        FTS candidate items with match-centered previews (query*, session, exclude_session, runtime, roles, since, until, contains, sort, include_provenance, max_chars)
-    session-transcript  Read one session timeline (session*, since, until, tail_loops, from_loop, to_loop, after_item_id, roles, include_reasoning, include_tools, include_runtime, include_provenance, max_chars)
-    item-context        Neighborhood around one item_id across its session (item_id*, window, include_reasoning, include_provenance, max_chars)
-    shell-calls         Audit shell calls + paired tool.output (program, session, runtime, since, until, failed_only, max_chars)
+    recent-sessions      List recently active sessions (runtime, cwd, since, until)
+    search-sessions      FTS candidate hits aggregated by session (query*, runtime, exclude_session, cwd, roles, since, until, min_hits)
+    search-items         FTS candidate items with match-centered previews (query*, session, exclude_session, runtime, roles, since, until, contains, sort, include_provenance, max_chars)
+    search-tool-outputs  Search/inspect tool.output items paired with calling tool metadata (query, session, runtime, tool_name, failed_only, since, until, include_provenance, max_chars)
+    session-loops        Outline one session's loops with UTC start timestamp, counts, outcome, and request/answer previews (session*, since, until, tail_loops, from_loop, to_loop, max_chars)
+    session-transcript   Read one session timeline (session*, since, until, tail_loops, from_loop, to_loop, after_item_id, roles, include_reasoning, include_tools, include_runtime, include_provenance, max_chars)
+    item-context         Neighborhood around one item_id across its session (item_id*, window, include_reasoning, include_provenance, max_chars)
+    read-items           Read bounded or paged verbatim text for verified item_ids (item_ids*, offset, max_chars, include_provenance)
+    shell-calls          Audit shell calls + paired tool.output (program, session, runtime, since, until, failed_only, max_chars)
 
   User templates for recurring read-only SQL live under <templates_dir>/<name>.sql
   (see `query template list` and `docs get how-to/query-evidence`; derive from
@@ -49,12 +52,16 @@ Conceptual model:
   Item     One independently queryable fact from Agent execution and the default query root.
 
   Loops order by session_position; Items inside a Loop order by loop_position
-  (Session-level Items may have no Loop). Every Item cites a non-empty record_ids array.
+  (Session-level Items may have NULL loop_id; use LEFT JOIN loops when preserving
+  all session items). Every Item cites a non-empty record_ids array.
 
 Semantic model and SQL encoding:
   Each Item has Semantic = {role, value, evidence_strength} (`structural` or `heuristic`).
-  The role selects the typed value; items.semantic is the stable SQL encoding. Top-level
-  domain TextContent is encoded as {blob_id} and resolved through blobs only when a query needs text.
+  The role selects the typed value; items.semantic is the stable SQL encoding—read fields
+  with json_extract(items.semantic, '$.role') (not `->`). Top-level domain TextContent is
+  encoded as {blob_id} and resolved through blobs only when a query needs text.
+  loops.model and loops.usage are JSON; cached/cache_write are subsets of input, reasoning
+  is a subset of output, and total tokens = input + output (never double-count subsets).
 
 Semantic role vocabulary:
   human.request               Human input that opens a new Loop.
@@ -75,10 +82,20 @@ Semantic role vocabulary:
   runtime.compaction_summary  A Runtime-produced summary that replaces earlier context.
   runtime.unknown             Meaningful bounded Runtime content whose more specific stable role is not yet known.
 
-Public SQL surface:
+Public SQL surface (do not query internal storage tables):
   Domain Relations: sources, records, sessions, loops, items
   Access Relations: blobs, item_search (text lookup and candidate retrieval; not domain objects)
   Caller-owned data: session_metadata (independent JSON store; see `session --help` and `docs get how-to/session-metadata`)
+
+  Public columns (exact names; use `schema get <RELATION>... --compact` for types/nullability):
+    sources           source_id, locator, runtime
+    records           record_id, source_id, source_position, content_range, fingerprint, occurred_at
+    sessions          session_id, runtime, native_id, identity_record_id, created_at, name, working_directory, source_ids, forked_from, delegated_from
+    loops             loop_id, session_id, session_position, native_id, start_record_id, end, model, usage
+    items             item_id, session_id, loop_id, loop_position, occurred_at, record_ids, semantic
+    blobs             blob_id, text, full_bytes, estimated_tokens
+    item_search       text
+    session_metadata  session_id, runtime, native_id, metadata, version, updated_at
 
 Session identity:
   sessions.session_id is the Trace Index-local join key; sessions.native_id is the
@@ -89,11 +106,13 @@ Query correctly:
   2. Join sessions or loops when Runtime, context, time, or order defines scope.
   3. Read non-text semantic.value members directly; join blobs only for text.
   4. Follow record_ids only for exact Runtime evidence or index-integrity debugging.
-  5. Use `schema get` for columns and `docs get <topic> --list-sections / --section <heading>` for targeted docs (e.g. `docs get reference/public-schema --section 'Semantic SQL encoding'`).
+  5. Use `schema get` for column types/nullability and `docs get <topic> --list-sections / --section <heading>` for targeted docs (e.g. `docs get reference/public-schema --section 'Semantic SQL encoding'`).
+  6. Text search (Format 5+): `item_search(search_query('...'))` (`rowid = items.item_id`) excludes tool calls, tool.output, and runtime bookkeeping—use `search-tool-outputs` or `shell-calls` for tool execution/outputs.
+  7. `query run` accepts positional SQL, `--sql <SQL>`, `--file`, or piped stdin (`--stdin` optional when piped). Check stderr for `notice:` (or JSON `complete: false` and `hint`) before treating results as exhaustive.
 
 Investigation defaults (details in `docs get how-to/query-evidence`):
   - Orient with the conversation spine: start with human.request, human.steering, agent.commentary, and agent.final_answer. This is an orientation view, not the complete evidence set.
-  - Narrow candidates before expanding text: count/scope first; a text-search hit is only a candidate—confirm Session, time, role, and exact Blob text before citing.
+  - Narrow candidates before expanding text: count/scope first; use `session-loops` to map long sessions before reading transcripts, and `read-items` (`-p item_ids=...`, optional `-p offset=...`) for verbatim/paged reading instead of dumping large transcript ranges; a text-search hit is only a candidate—confirm Session, time, role, and exact Blob text before citing.
   - Match evidence depth to the claim: Human roles support Human requests/decisions; Agent commentary/answers show proposals/reports; Tool Calls/Outputs show execution; Records prove raw Runtime fields.
   - Order Loops by session_position and Items by loop_position rather than relying on timestamps or numeric ids alone.
   - Preserve population denominators: report contributing and missing counts separately; an inner join can silently redefine the population, and missing is not zero.
@@ -246,8 +265,8 @@ Examples:
   trace-index query run \
     "SELECT json_extract(semantic, '$.role') AS role, COUNT(*) AS item_count FROM items GROUP BY role"
 
-  Use --stdin for multiline SQL so the shell does not turn newlines into a
-  literal \n sequence:
+  Use --stdin for multiline SQL (or pipe stdin directly) so the shell does not
+  turn newlines into a literal \n sequence:
 
   trace-index query run --format tsv --params-json '{"loop_id":1}' --stdin <<'SQL'
   SELECT loop_position, json_extract(semantic, '$.role') AS role
@@ -745,19 +764,23 @@ enum QueryFormat {
 #[command(after_help = QUERY_RUN_AFTER_HELP)]
 #[command(group(
     ArgGroup::new("input")
-        .required(true)
+        .required(false)
         .multiple(false)
-        .args(["sql", "file", "stdin"])
+        .args(["sql", "sql_flag", "file", "stdin"])
 ))]
 struct QueryRunArgs {
-    /// SQL statement to execute. Prefer --file or --stdin for multiline SQL.
+    /// SQL statement to execute. Prefer --file or --stdin (or piped stdin) for multiline SQL.
     sql: Option<String>,
+
+    /// SQL statement to execute (flag alias for positional SQL).
+    #[arg(long = "sql", value_name = "SQL")]
+    sql_flag: Option<String>,
 
     /// Read the SQL statement from a UTF-8 file.
     #[arg(long, value_name = "PATH")]
     file: Option<PathBuf>,
 
-    /// Read the SQL statement from standard input.
+    /// Read the SQL statement from standard input (also automatic when stdin is piped).
     #[arg(long)]
     stdin: bool,
 

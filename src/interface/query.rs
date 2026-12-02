@@ -197,7 +197,7 @@ pub fn query_sql_with_params(
                     crate::storage::schema::STORAGE_FORMAT
                 )
             } else {
-                "inspect the current public relations and columns with 'trace-index schema list' or 'trace-index schema get <RELATION> --compact'".to_owned()
+                format_missing_schema_hint(sql, &error)
             };
             Err(error.context(hint))
         }
@@ -246,6 +246,89 @@ fn error_mentions_item_search_terms(error: &anyhow::Error) -> bool {
     error
         .chain()
         .any(|cause| cause.to_string().contains("item_search_terms"))
+}
+
+fn format_missing_schema_hint(sql: &str, error: &anyhow::Error) -> String {
+    let is_missing_column = error
+        .chain()
+        .any(|cause| cause.to_string().contains("no such column:"));
+    if is_missing_column {
+        let identifiers = collect_sql_identifiers(sql);
+        let referenced: Vec<String> = PUBLIC_RELATIONS
+            .iter()
+            .filter(|relation| identifiers.contains(relation.name))
+            .map(|relation| {
+                let columns = relation
+                    .columns
+                    .iter()
+                    .map(|col| col.name)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{}({columns})", relation.name)
+            })
+            .collect();
+        if !referenced.is_empty() {
+            return format!(
+                "public columns for referenced relations: {}; inspect full details with 'trace-index schema list' or 'trace-index schema get <RELATION> --compact'",
+                referenced.join("; ")
+            );
+        }
+    }
+    let relations = PUBLIC_RELATIONS
+        .iter()
+        .map(|relation| relation.name)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "available public relations: {relations}; inspect columns with 'trace-index schema list' or 'trace-index schema get <RELATION> --compact'"
+    )
+}
+
+fn collect_sql_identifiers(sql: &str) -> BTreeSet<String> {
+    let bytes = sql.as_bytes();
+    let mut out = BTreeSet::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            byte if byte.is_ascii_alphabetic() || byte == b'_' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                out.insert(sql[start..i].to_ascii_lowercase());
+            }
+            _ => i += 1,
+        }
+    }
+    out
 }
 
 #[derive(Default)]
@@ -1287,5 +1370,44 @@ mod tests {
             fts_msg.contains("item_search(trigram_query('...'))"),
             "{fts_msg}"
         );
+    }
+
+    #[test]
+    fn missing_column_and_table_errors_surface_inline_public_schema_hints() {
+        let directory = tempdir().expect("temp directory");
+        let database = directory.path().join("index.sqlite");
+        let store = Store::open(&database).expect("open store");
+        insert_search_fixture(&store);
+
+        let bad_session_col = query_sql(&store, "SELECT cwd FROM sessions", TEST_BUDGET)
+            .expect_err("sessions has working_directory, not cwd");
+        let msg = format!("{bad_session_col:#}");
+        assert!(msg.contains("sessions("), "{msg}");
+        assert!(msg.contains("working_directory"), "{msg}");
+        assert!(
+            msg.contains("trace-index schema get <RELATION> --compact"),
+            "{msg}"
+        );
+
+        let bad_join_col = query_sql(
+            &store,
+            "SELECT l.started_at, s.native_id FROM loops l JOIN sessions s ON s.session_id = l.session_id",
+            TEST_BUDGET,
+        )
+        .expect_err("loops has start_record_id, not started_at");
+        let join_msg = format!("{bad_join_col:#}");
+        assert!(join_msg.contains("loops("), "{join_msg}");
+        assert!(join_msg.contains("start_record_id"), "{join_msg}");
+        assert!(join_msg.contains("sessions("), "{join_msg}");
+
+        let bad_table = query_sql(&store, "SELECT * FROM ghost_table", TEST_BUDGET)
+            .expect_err("ghost_table does not exist");
+        let table_msg = format!("{bad_table:#}");
+        assert!(
+            table_msg.contains("available public relations:"),
+            "{table_msg}"
+        );
+        assert!(table_msg.contains("sessions"), "{table_msg}");
+        assert!(table_msg.contains("items"), "{table_msg}");
     }
 }

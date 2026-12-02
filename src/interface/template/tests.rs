@@ -925,6 +925,313 @@ fn transcript_and_item_templates_support_time_window_provenance_and_deferred_blo
     assert!(si_prov.query.columns.iter().any(|c| c == "record_ids"));
 }
 
+#[test]
+fn search_tool_outputs_executes_cleanly_and_uses_indexes() {
+    let dir = tempdir().expect("tempdir");
+    let store = Store::open(&dir.path().join("index.sqlite")).expect("open store");
+    seed_rich_fixture(&store);
+    let registry = TemplateRegistry::load(&dir.path().join("config.toml")).expect("registry");
+
+    let sto = registry
+        .get("search-tool-outputs")
+        .expect("search-tool-outputs");
+    let res = execute_template(
+        sto,
+        &store,
+        &[
+            "query=exit code 101".to_owned(),
+            "failed_only=true".to_owned(),
+            "tool_name=exec_command".to_owned(),
+            "runtime=codex".to_owned(),
+            "max_chars=120".to_owned(),
+        ],
+        None,
+        TEST_BUDGET,
+    )
+    .expect("search-tool-outputs filtered");
+    assert_eq!(res.query.returned, 1);
+    assert_eq!(res.query.rows[0]["output_item_id"], 4);
+    assert_eq!(res.query.rows[0]["call_item_id"], 3);
+    assert_eq!(res.query.rows[0]["call_role"], "agent.tool_call.shell");
+    assert_eq!(res.query.rows[0]["tool_name"], "exec_command");
+    assert_eq!(res.query.rows[0]["command_or_args"], "cargo test --locked");
+    assert_eq!(res.query.rows[0]["exit_code"], 101);
+    assert_eq!(res.query.rows[0]["failed"], 1);
+    assert!(
+        res.query.rows[0]["preview"]
+            .as_str()
+            .expect("preview")
+            .contains("exit code 101")
+    );
+    assert!(!res.query.columns.iter().any(|c| c == "record_ids"));
+
+    let res_all = execute_template(
+        sto,
+        &store,
+        &["session=1".to_owned(), "include_provenance=true".to_owned()],
+        None,
+        TEST_BUDGET,
+    )
+    .expect("search-tool-outputs by session");
+    assert_eq!(res_all.query.returned, 1);
+    assert!(res_all.query.columns.iter().any(|c| c == "record_ids"));
+
+    let rendered = render_template(sto, &store, &["query=exit code 101".to_owned()])
+        .expect("render search-tool-outputs");
+    let plan = explain_plan(&store, &rendered.sql, &rendered.params);
+    assert!(
+        plan.contains("items_role_occurred"),
+        "search-tool-outputs should use items_role_occurred; plan:\n{plan}"
+    );
+    assert!(
+        !plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+        "search-tool-outputs must stream reverse occurred_at without temp B-tree sort; plan:\n{plan}"
+    );
+    assert!(
+        !plan.contains("SCAN domain_items"),
+        "search-tool-outputs must not full-scan domain_items; plan:\n{plan}"
+    );
+
+    // Scoped plans: -p session uses items_session; -p tool_name uses indexed lookup (no full scan).
+    let sess_rendered =
+        render_template(sto, &store, &["session=1".to_owned()]).expect("render session plan");
+    let sess_plan = explain_plan(&store, &sess_rendered.sql, &sess_rendered.params);
+    assert!(
+        sess_plan.contains("items_session"),
+        "session-scoped search-tool-outputs should use items_session; plan:\n{sess_plan}"
+    );
+    let tool_rendered = render_template(sto, &store, &["tool_name=exec_command".to_owned()])
+        .expect("render tool_name plan");
+    let tool_plan = explain_plan(&store, &tool_rendered.sql, &tool_rendered.params);
+    assert!(
+        !tool_plan.contains("SCAN domain_items"),
+        "tool_name-scoped search-tool-outputs must not full-scan domain_items; plan:\n{tool_plan}"
+    );
+}
+
+#[test]
+fn search_tool_outputs_handles_non_shell_unlinked_and_null_text_outputs() {
+    let dir = tempdir().expect("tempdir");
+    let store = Store::open(&dir.path().join("index.sqlite")).expect("open store");
+    seed_rich_fixture(&store);
+    store
+        .connection()
+        .execute_batch(
+            r#"
+            INSERT INTO content_blobs(id, hash, text, full_bytes, estimated_tokens)
+            VALUES (5, X'05', 'Read file OK: 中文内容', 26, 8);
+            INSERT INTO domain_items(id, session_id, source_id, loop_id, loop_position, occurred_at, semantic)
+            VALUES
+                (6, 1, 1, 2, 1, 1763500005000,
+                 json('{"role":"agent.tool_call","value":{"tool_name":"read_file","arguments":"{\"path\":\"foo.rs\"}"},"evidence_strength":"structural"}')),
+                (7, 1, 1, 2, 2, 1763500006000,
+                 json('{"role":"tool.output","value":{"call_item_id":6,"failed":false,"text":{"blob_id":5}},"evidence_strength":"structural"}')),
+                (8, 1, 1, 2, 3, 1763500007000,
+                 json('{"role":"tool.output","value":{"failed":false},"evidence_strength":"structural"}'));
+            INSERT INTO item_records(item_id, record_id) VALUES (6, 5), (7, 5), (8, 5);
+            "#,
+        )
+        .expect("seed non-shell and null-text outputs");
+    let registry = TemplateRegistry::load(&dir.path().join("config.toml")).expect("registry");
+    let sto = registry
+        .get("search-tool-outputs")
+        .expect("search-tool-outputs");
+
+    // Without query: returns shell output (4), non-shell read_file output (7), and unlinked null-text output (8).
+    let all = execute_template(sto, &store, &["session=1".to_owned()], None, TEST_BUDGET)
+        .expect("all outputs");
+    assert_eq!(all.query.returned, 3);
+    assert_eq!(all.query.rows[0]["output_item_id"], 8);
+    assert!(all.query.rows[0]["call_item_id"].is_null());
+    assert!(all.query.rows[0]["preview"].is_null());
+    assert_eq!(all.query.rows[1]["output_item_id"], 7);
+    assert_eq!(all.query.rows[1]["tool_name"], "read_file");
+    assert_eq!(
+        all.query.rows[1]["command_or_args"],
+        "{\"path\":\"foo.rs\"}"
+    );
+
+    // With query: matches non-shell output (7) and drops null-text output (8).
+    let matched = execute_template(
+        sto,
+        &store,
+        &["query=中文内容".to_owned()],
+        None,
+        TEST_BUDGET,
+    )
+    .expect("query non-shell output");
+    assert_eq!(matched.query.returned, 1);
+    assert_eq!(matched.query.rows[0]["output_item_id"], 7);
+
+    // read-items reports published_bytes (UTF-8 bytes) distinct from text_chars (Unicode scalars).
+    let ri = registry.get("read-items").expect("read-items");
+    let cjk = execute_template(ri, &store, &["item_ids=7".to_owned()], None, TEST_BUDGET)
+        .expect("read cjk item");
+    assert_eq!(cjk.query.rows[0]["full_bytes"], 26);
+    assert_eq!(cjk.query.rows[0]["published_bytes"], 26);
+    assert_eq!(cjk.query.rows[0]["text_chars"], 18);
+}
+
+#[test]
+fn read_items_reads_canonical_order_pages_and_fails_fast() {
+    let dir = tempdir().expect("tempdir");
+    let store = Store::open(&dir.path().join("index.sqlite")).expect("open store");
+    seed_rich_fixture(&store);
+    let registry = TemplateRegistry::load(&dir.path().join("config.toml")).expect("registry");
+
+    let ri = registry.get("read-items").expect("read-items");
+    let read_multi = execute_template(
+        ri,
+        &store,
+        &["item_ids=5,3,2,4".to_owned()],
+        None,
+        TEST_BUDGET,
+    )
+    .expect("read-items multi");
+    assert_eq!(read_multi.query.returned, 4);
+    let ordered_ids: Vec<i64> = read_multi
+        .query
+        .rows
+        .iter()
+        .map(|row| row["item_id"].as_i64().expect("item_id"))
+        .collect();
+    assert_eq!(ordered_ids, vec![2, 3, 4, 5]);
+    assert_eq!(read_multi.query.rows[1]["content"], "cargo test --locked");
+    assert_eq!(read_multi.query.rows[2]["call_item_id"], 3);
+    assert_eq!(read_multi.query.rows[2]["exit_code"], 101);
+    assert_eq!(read_multi.query.rows[2]["published_bytes"], 36);
+    assert!(read_multi.query.columns.iter().any(|c| c == "runtime"));
+    assert!(read_multi.query.columns.iter().any(|c| c == "native_id"));
+    assert!(!read_multi.query.columns.iter().any(|c| c == "record_ids"));
+    assert!(
+        !read_multi
+            .query
+            .columns
+            .iter()
+            .any(|c| c == "working_directory")
+    );
+
+    let paged = execute_template(
+        ri,
+        &store,
+        &[
+            "item_ids=4".to_owned(),
+            "offset=12".to_owned(),
+            "max_chars=6".to_owned(),
+            "include_provenance=true".to_owned(),
+        ],
+        None,
+        TEST_BUDGET,
+    )
+    .expect("read-items paged");
+    assert_eq!(paged.query.returned, 1);
+    assert_eq!(paged.query.rows[0]["content"], "failed");
+    assert_eq!(paged.query.rows[0]["returned_chars"], 6);
+    assert_eq!(paged.query.rows[0]["text_chars"], 36);
+    assert!(paged.query.columns.iter().any(|c| c == "record_ids"));
+    assert!(paged.query.columns.iter().any(|c| c == "working_directory"));
+
+    let missing = execute_template(
+        ri,
+        &store,
+        &["item_ids=2,99999".to_owned()],
+        None,
+        TEST_BUDGET,
+    )
+    .expect_err("nonexistent item_id must fail");
+    assert!(missing.to_string().contains("99999"), "{missing}");
+    let non_int = execute_template(ri, &store, &["item_ids=abc".to_owned()], None, TEST_BUDGET)
+        .expect_err("non-integer item_id must fail");
+    assert!(non_int.to_string().contains("integer"), "{non_int}");
+}
+
+#[test]
+fn session_loops_maps_loops_with_counts_utc_and_previews() {
+    let dir = tempdir().expect("tempdir");
+    let store = Store::open(&dir.path().join("index.sqlite")).expect("open store");
+    seed_rich_fixture(&store);
+    let registry = TemplateRegistry::load(&dir.path().join("config.toml")).expect("registry");
+
+    let sl = registry.get("session-loops").expect("session-loops");
+    let res = execute_template(sl, &store, &["session=1".to_owned()], None, TEST_BUDGET)
+        .expect("session-loops");
+    assert_eq!(res.query.returned, 2);
+    assert_eq!(res.query.rows[0]["session_position"], 0);
+    assert_eq!(res.query.rows[0]["item_count"], 3);
+    assert_eq!(res.query.rows[0]["tool_calls"], 1);
+    assert_eq!(res.query.rows[0]["failed_tools"], 1);
+    assert_eq!(res.query.rows[0]["request_item_id"], 2);
+    assert!(
+        res.query.rows[0]["started_utc"]
+            .as_str()
+            .expect("started_utc")
+            .ends_with('Z')
+    );
+    assert!(
+        res.query.rows[0]["request_preview"]
+            .as_str()
+            .expect("request_preview")
+            .contains("gateway relay")
+    );
+    assert_eq!(res.query.rows[1]["session_position"], 1);
+    assert_eq!(res.query.rows[1]["answer_item_id"], 5);
+    assert!(
+        res.query.rows[1]["answer_preview"]
+            .as_str()
+            .expect("answer_preview")
+            .contains("fixed gateway relay")
+    );
+
+    // tail_loops and from_loop/to_loop filters work cleanly.
+    let tail = execute_template(
+        sl,
+        &store,
+        &["session=1".to_owned(), "tail_loops=1".to_owned()],
+        None,
+        TEST_BUDGET,
+    )
+    .expect("session-loops tail_loops");
+    assert_eq!(tail.query.returned, 1);
+    assert_eq!(tail.query.rows[0]["session_position"], 1);
+
+    // EXPLAIN QUERY PLAN verifies session_loops uses loops_session_position without full scan.
+    let rendered = render_template(sl, &store, &["session=1".to_owned()]).expect("render");
+    let plan = explain_plan(&store, &rendered.sql, &rendered.params);
+    assert!(
+        plan.contains("loops_session_position"),
+        "session-loops should use loops_session_position; plan:\n{plan}"
+    );
+    assert!(
+        !plan.contains("SCAN domain_items"),
+        "session-loops must not full-scan domain_items; plan:\n{plan}"
+    );
+    assert!(
+        !plan.contains("USE TEMP B-TREE"),
+        "session-loops must stream without temp B-tree sorts; plan:\n{plan}"
+    );
+
+    // Single-session search-items and search-tool-outputs omit redundant runtime/native_id columns.
+    let si = registry.get("search-items").expect("search-items");
+    let si_sess = execute_template(
+        si,
+        &store,
+        &["query=gateway relay".to_owned(), "session=1".to_owned()],
+        None,
+        TEST_BUDGET,
+    )
+    .expect("single-session search-items");
+    assert!(!si_sess.query.columns.iter().any(|c| c == "native_id"));
+    assert!(si_sess.query.columns.iter().any(|c| c == "occurred_utc"));
+
+    let sto = registry
+        .get("search-tool-outputs")
+        .expect("search-tool-outputs");
+    let sto_sess = execute_template(sto, &store, &["session=1".to_owned()], None, TEST_BUDGET)
+        .expect("single-session search-tool-outputs");
+    assert!(!sto_sess.query.columns.iter().any(|c| c == "native_id"));
+    assert!(sto_sess.query.columns.iter().any(|c| c == "occurred_utc"));
+}
+
 fn explain_plan(
     store: &Store,
     sql: &str,

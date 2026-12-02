@@ -6,9 +6,21 @@ All notable public changes to Trace Index are documented here.
 
 ### Added
 
+- Add three built-in SQL templates for common investigation workflows:
+  - `search-tool-outputs`: search or inspect FTS-excluded `tool.output` items paired with calling tool metadata, command/args preview, exit status, and match-centered snippets.
+  - `session-loops`: outline a session's loops in canonical order with UTC start timestamps, item/tool/failure counts, outcome, model, and request/final-answer previews (zero `USE TEMP B-TREE` sorts).
+  - `read-items`: read bounded or character-paged verbatim text and byte/char length metadata for up to 200 verified `item_ids` (introducing the `item_ref` list item type).
+- Add `query run --sql <SQL>` alias, automatic piped stdin reading when no SQL input flag/positional argument is provided, and inline `PUBLIC_RELATIONS` column/relation hints on SQLite `no such column:` / `no such table:` errors.
+- Add human-readable UTC timestamp columns (`occurred_utc`, `last_utc`, `started_utc`) alongside raw epoch-millisecond columns across all time-bearing built-in templates.
 - Add the `workbuddy` Runtime for WorkBuddy / CodeBuddy Responses-style JSONL traces, with Session titles, separated user-query context, reasoning, tool calls and correlated outputs, shell structure, and explicit default-root discovery. Final-answer fallback is heuristic; message completion does not imply an outer Loop outcome.
 - Add the `traex` Runtime for Codex-compatible TraeX rollouts and appended history mutations, including native-root discovery and compressed Sources.
 - Extend the additive Format 5 Runtime-constraint upgrade to both Runtimes while preserving existing evidence identities.
+
+### Changed
+
+- Unify Agent bootstrap guidance onto `trace-index --help` (Option A progressive disclosure): trim `.agents/skills/trace-index/SKILL.md` to a ~1.7 KB version-matched entry point and add exact public relation column summaries (verified against `PUBLIC_RELATIONS` and `SEMANTIC_ROLES` in tests) to `ROOT_AFTER_HELP`.
+- Tighten default scan budgets across built-in templates (`search-items`: 15×200, `session-transcript`: 40×400, `item-context`: window=4×400) and omit repeated `runtime`/`native_id` columns on single-session `search-items` and `search-tool-outputs` queries while keeping the uniform 64 KiB output budget.
+- Clarify FTS exclusion and short/punctuation-split literal hints (`search-tool-outputs`, `search-items -p query='<word>' -p contains='<literal>'`) and fix the `--format` CLI error hint to reflect `docs get --output json|markdown`.
 
 ## [0.7.0] - 2026-11-30
 

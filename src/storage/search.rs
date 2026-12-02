@@ -109,7 +109,7 @@ pub(crate) fn make_term_search_query(query: &str) -> std::result::Result<String,
     if parsed.is_empty() {
         return Err(
             "search_query requires at least one 2+ character word, identifier, prefix (4+ chars with trailing '*'), or CJK term; \
-             narrow structurally and scan blobs with instr() for single characters or punctuation literals",
+             pair short, punctuation-only, or punctuation-split literals (e.g. '1.0.0') with a 2+ char term via search-items -p query='<word>' -p contains='<literal>', or narrow structurally and scan blobs with instr()",
         );
     }
 

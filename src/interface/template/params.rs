@@ -238,9 +238,15 @@ fn coerce_param(
             Ok((SqlParamValue::Text(value.to_owned()), true, None))
         }
         ParamType::List => {
-            let items = parse_list_items(name, spec, raw)?;
-            let encoded = serde_json::to_string(&items)?;
-            Ok((SqlParamValue::Text(encoded), true, None))
+            if spec.item_type == Some(ListItemType::ItemRef) {
+                let ids = parse_item_ref_list(name, raw, store)?;
+                let encoded = serde_json::to_string(&ids)?;
+                Ok((SqlParamValue::Text(encoded), true, None))
+            } else {
+                let items = parse_list_items(name, spec, raw)?;
+                let encoded = serde_json::to_string(&items)?;
+                Ok((SqlParamValue::Text(encoded), true, None))
+            }
         }
         ParamType::Time => {
             let epoch_ms = parse_time_instant_ms(name, raw, now_ms)?;
@@ -305,7 +311,7 @@ fn validate_semantic_role_membership(name: &str, value: &str, searchable_only: b
     }
     if searchable_only && is_fts_excluded_role(value) {
         bail!(
-            "semantic role {value:?} is not indexed in full-text search (FTS excludes agent.tool_call, agent.tool_call.shell, and tool.output); use the `shell-calls` template or query `items`/`blobs` directly"
+            "semantic role {value:?} is not indexed in full-text search (FTS excludes agent.tool_call, agent.tool_call.shell, and tool.output); use the `search-tool-outputs` or `shell-calls` template, or query `items`/`blobs` directly"
         );
     }
     Ok(())
@@ -317,7 +323,7 @@ fn validate_enum_value(name: &str, spec: &ParamSpec, value: &str) -> Result<()> 
         Some(ListItemType::SearchableSemanticRole) => {
             validate_semantic_role_membership(name, value, true)
         }
-        Some(ListItemType::String) | None => {
+        Some(ListItemType::String | ListItemType::ItemRef) | None => {
             if spec.values.iter().any(|candidate| candidate == value) {
                 return Ok(());
             }
@@ -327,6 +333,46 @@ fn validate_enum_value(name: &str, spec: &ParamSpec, value: &str) -> Result<()> 
             );
         }
     }
+}
+
+fn parse_item_ref_list(name: &str, raw: &str, store: &Store) -> Result<Vec<i64>> {
+    const MAX_ITEM_REF_LIST: usize = 200;
+    let mut ids = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            bail!("list parameter {name:?} contains an empty item_id in {raw:?}");
+        }
+        let item_id: i64 = trimmed.parse().map_err(|_| {
+            anyhow::anyhow!("parameter {name:?} expects integer item_id values, got {trimmed:?}")
+        })?;
+        if item_id < 1 {
+            bail!("parameter {name:?} expects positive item_id values, got {item_id}");
+        }
+        if !ids.contains(&item_id) {
+            ids.push(item_id);
+        }
+    }
+    if ids.is_empty() {
+        bail!("list parameter {name:?} must not be empty");
+    }
+    if ids.len() > MAX_ITEM_REF_LIST {
+        bail!(
+            "list parameter {name:?} accepts at most {MAX_ITEM_REF_LIST} item_ids, got {}",
+            ids.len()
+        );
+    }
+    for &item_id in &ids {
+        let exists: bool = store.connection().query_row(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE item_id = ?1)",
+            params![item_id],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            bail!("item_id {item_id} not found for parameter {name:?}");
+        }
+    }
+    Ok(ids)
 }
 
 fn parse_list_items(name: &str, spec: &ParamSpec, raw: &str) -> Result<Vec<String>> {
@@ -343,7 +389,7 @@ fn parse_list_items(name: &str, spec: &ParamSpec, raw: &str) -> Result<Vec<Strin
             Some(ListItemType::SearchableSemanticRole) => {
                 validate_semantic_role_membership(name, trimmed, true)?;
             }
-            Some(ListItemType::String) | None => {}
+            Some(ListItemType::String | ListItemType::ItemRef) | None => {}
         }
         items.push(trimmed.to_owned());
     }

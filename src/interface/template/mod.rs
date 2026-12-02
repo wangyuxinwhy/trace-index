@@ -28,10 +28,16 @@ const BUILTIN_SOURCES: &[(&str, &str)] = &[
     ),
     ("search-items", include_str!("builtin/search-items.sql")),
     (
+        "search-tool-outputs",
+        include_str!("builtin/search-tool-outputs.sql"),
+    ),
+    ("session-loops", include_str!("builtin/session-loops.sql")),
+    (
         "session-transcript",
         include_str!("builtin/session-transcript.sql"),
     ),
     ("item-context", include_str!("builtin/item-context.sql")),
+    ("read-items", include_str!("builtin/read-items.sql")),
     ("shell-calls", include_str!("builtin/shell-calls.sql")),
     (
         "recent-sessions",
