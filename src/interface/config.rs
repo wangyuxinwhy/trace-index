@@ -733,6 +733,10 @@ fn discover_standard_roots(context: &ResolutionContext) -> Result<Vec<FileRootCo
         ("dsh", home.join(".dsh/sessions")),
         ("claude", home.join(".claude/projects")),
         ("antigravity", home.join(".gemini/antigravity-cli/brain")),
+        ("traex", home.join(".trae/cli/sessions")),
+        ("workbuddy", home.join(".workbuddy/projects")),
+        ("workbuddy-ai", home.join(".workbuddy-ai/projects")),
+        ("codebuddy", home.join(".codebuddy/projects")),
     ]
     .into_iter()
     .filter(|(_, path)| path.is_dir())

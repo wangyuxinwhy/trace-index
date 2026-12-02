@@ -114,7 +114,7 @@ pub(crate) fn get(path: &Path, runtime: &str, native_id: &str) -> Result<Documen
 fn validate_target(runtime: &str, native_id: &str) -> Result<()> {
     ensure!(
         crate::adapters::adapter::AdapterKind::ALL_NAMES.contains(&runtime),
-        "unknown Runtime {runtime:?}; expected codex, pi, claude, antigravity or dsh"
+        "unknown Runtime {runtime:?}; expected codex, pi, claude, antigravity, dsh, traex or workbuddy"
     );
     ensure!(!native_id.is_empty(), "native_id must not be empty");
     Ok(())

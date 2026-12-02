@@ -1,11 +1,11 @@
 ---
 title: Supported Trace Formats
-description: Recognized Codex, Pi, Claude Code, Antigravity CLI, and DeepSeek Harness (DSH) JSONL Sources and edge-case behavior.
+description: Recognized Codex, Pi, Claude Code, Antigravity CLI, DeepSeek Harness (DSH), TraeX, and WorkBuddy JSONL Sources and edge-case behavior.
 ---
 
 # Supported Trace Formats
 
-Trace Index recognizes JSONL Sources written by Codex, Pi, Claude Code, Antigravity CLI, and DeepSeek Harness (DSH). A Source must provide enough Runtime evidence to establish one logical Session identity before domain facts are published.
+Trace Index recognizes JSONL Sources written by Codex, Pi, Claude Code, Antigravity CLI, DeepSeek Harness (DSH), TraeX, and WorkBuddy. A Source must provide enough Runtime evidence to establish one logical Session identity before domain facts are published.
 
 ## Common ingestion behavior
 
@@ -52,6 +52,18 @@ The Runtime key is `dsh`. The Adapter recognizes DeepSeek Harness v4 Session JSO
 DSH provides explicit Session metadata (including fork and subagent parent lineage), native turn boundaries and outcomes, model configuration and context capacity, producer-attributed human versus synthetic inputs, reasoning and assistant text blocks, tool calls (including parsed shell structure for declared shell tools), correlated tool outputs, subagent delegations and reports, and compaction summaries. Lifecycle, inbox-queue, and control bookkeeping records remain in the physical Record layer without creating duplicate timeline Items.
 
 Existing Format 5 indexes receive an additive in-place Runtime-constraint upgrade on a write-mode open without changing the storage format or rebuilding unrelated tables. Read-only opens never modify the database.
+
+## TraeX
+
+The Runtime key is `traex`. The Adapter accepts Codex-compatible rollout Records with a Trae provider Session header, or JSONL files in the native `~/.trae/cli/sessions` layout. It projects appended `history_mutation` items through the shared Codex mapping; replacement history is retained as Records without replaying duplicate Items. Plain JSONL and Zstandard siblings use the same complete-line and encoding-switch rules as Codex. `config init --discover` includes `~/.trae/cli/sessions` when present.
+
+## WorkBuddy / CodeBuddy
+
+The Runtime key is `workbuddy` for the Responses-style JSONL protocol shared by these clients. `config init --discover` includes existing `~/.workbuddy/projects`, `~/.workbuddy-ai/projects`, and `~/.codebuddy/projects` roots. Adding roots to an existing configuration is explicit; discovery does not continually add newly created roots. The Adapter recognizes typed message, reasoning, function-call, result, and title Records with a Session identity. Shared bookkeeping such as a file-history snapshot requires the native project path to distinguish it from Claude Code.
+
+User messages provide heuristic Loop groupings. A complete user-query envelope, optionally preceded by Runtime reminder blocks, is separated from its Runtime context; unwrapped user-role input remains heuristic human evidence. Internal compaction, context, and skipped/error notices do not open user Loops. Assistant text, exposed raw reasoning, image presence, tool arguments, call-to-output links, declared Bash commands, structured exit codes, model identity from assistant metadata, and ranked Session titles are projected when available. Items observed before a user request remain Session-level Items.
+
+The last completed assistant message is a heuristic final-answer candidate only while no later assistant generation, reasoning, tool call, or tool result establishes continued execution. Appending such activity reclassifies the candidate as commentary on the next sync. Message completion does not establish an outer execution outcome: Loop end and outcome remain absent. Usage, native outer-execution identities, lineage, and subagent relationships are not currently projected. Bookkeeping and unsupported native shapes remain Records; the Adapter does not infer those missing facts from text or message adjacency.
 
 ## Runtime evolution
 

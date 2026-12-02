@@ -198,9 +198,13 @@ fn config_init_discover_adds_only_standard_roots_that_exist() {
     let codex = home.join(".codex/sessions");
     let antigravity = home.join(".gemini/antigravity-cli/brain");
     let dsh = home.join(".dsh/sessions");
+    let traex = home.join(".trae/cli/sessions");
+    let workbuddy = home.join(".workbuddy/projects");
     fs::create_dir_all(&codex).expect("create existing Codex root");
     fs::create_dir_all(&antigravity).expect("create existing Antigravity root");
     fs::create_dir_all(&dsh).expect("create existing DSH root");
+    fs::create_dir_all(&traex).expect("create existing TraeX root");
+    fs::create_dir_all(&workbuddy).expect("create existing WorkBuddy root");
     let mut command = Command::new(env!("CARGO_BIN_EXE_trace-index"));
     command
         .env_remove("TRACE_INDEX_CONFIG")
@@ -214,13 +218,17 @@ fn config_init_discover_adds_only_standard_roots_that_exist() {
     let roots = initialized["data"]["config"]["roots"]
         .as_array()
         .expect("effective roots");
-    assert_eq!(roots.len(), 3);
+    assert_eq!(roots.len(), 5);
     assert_eq!(roots[0]["label"], "codex");
     assert_eq!(roots[0]["path"], path_text(&codex));
     assert_eq!(roots[1]["label"], "dsh");
     assert_eq!(roots[1]["path"], path_text(&dsh));
     assert_eq!(roots[2]["label"], "antigravity");
     assert_eq!(roots[2]["path"], path_text(&antigravity));
+    assert_eq!(roots[3]["label"], "traex");
+    assert_eq!(roots[3]["path"], path_text(&traex));
+    assert_eq!(roots[4]["label"], "workbuddy");
+    assert_eq!(roots[4]["path"], path_text(&workbuddy));
 }
 
 #[test]

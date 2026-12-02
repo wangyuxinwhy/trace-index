@@ -229,9 +229,14 @@ fn open_and_detect_new_source<'a>(
         canonical,
         options.max_record_bytes.max(MAX_ADAPTER_DETECTION_BYTES),
     )?;
-    if is_compressed(canonical) && !matches!(adapter, AdapterKind::Codex | AdapterKind::Dsh) {
+    if is_compressed(canonical)
+        && !matches!(
+            adapter,
+            AdapterKind::Codex | AdapterKind::Dsh | AdapterKind::Traex
+        )
+    {
         return Err(UnrecognizedSource(format!(
-            "{}: Zstandard input is supported for Codex and DSH traces",
+            "{}: Zstandard input is supported for Codex, DSH, and TraeX traces",
             canonical.display()
         ))
         .into());
@@ -407,7 +412,8 @@ fn persist_prepared_new_source(
             "UPDATE trace_sources
                 SET adapter = ?2, file_size = ?3, modified_ns = ?4, indexed_bytes = ?5,
                     indexed_lines = ?6, indexed_fingerprint = ?7,
-                    status = ?8, last_error = NULL, updated_at = CURRENT_TIMESTAMP
+                    status = ?8, last_error = NULL, updated_at = CURRENT_TIMESTAMP,
+                    adapter_revision = ?9
               WHERE id = ?1",
             params![
                 source_id,
@@ -418,6 +424,7 @@ fn persist_prepared_new_source(
                 to_sql_i64(record_count, "indexed lines")?,
                 prepared.fingerprint,
                 source_status(prepared.incomplete_tail),
+                AdapterKind::DETECTION_REVISION,
             ],
         )
         .context("failed to update source state")?;

@@ -11,6 +11,8 @@ use super::runtime::claude::ClaudeProjector;
 use super::runtime::codex::CodexProjector;
 use super::runtime::dsh::{self, DshProjector};
 use super::runtime::pi::PiProjector;
+use super::runtime::traex::{self, TraexProjector};
+use super::runtime::workbuddy::{self, WorkbuddyProjector};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdapterKind {
@@ -19,12 +21,26 @@ pub(crate) enum AdapterKind {
     Claude,
     Antigravity,
     Dsh,
+    Traex,
+    Workbuddy,
 }
 
 impl AdapterKind {
+    /// Bump when detection rules change so persisted Sources are re-detected
+    /// before the size/mtime fast path can reuse their Runtime classification.
+    pub(crate) const DETECTION_REVISION: u32 = 1;
+
     /// Canonical list of Runtime names supported by this binary, used to keep
     /// storage CHECK constraints and metadata validation synchronized.
-    pub(crate) const ALL_NAMES: &[&str] = &["codex", "claude", "pi", "antigravity", "dsh"];
+    pub(crate) const ALL_NAMES: &[&str] = &[
+        "codex",
+        "claude",
+        "pi",
+        "antigravity",
+        "dsh",
+        "traex",
+        "workbuddy",
+    ];
 
     pub(crate) const fn name(self) -> &'static str {
         match self {
@@ -33,6 +49,8 @@ impl AdapterKind {
             Self::Claude => "claude",
             Self::Antigravity => "antigravity",
             Self::Dsh => "dsh",
+            Self::Traex => "traex",
+            Self::Workbuddy => "workbuddy",
         }
     }
 }
@@ -56,6 +74,9 @@ pub(crate) fn detect_at(bytes: &[u8], path: Option<&Path>) -> Result<AdapterKind
     if dsh::is_header(&value) {
         return Ok(AdapterKind::Dsh);
     }
+    if traex::is_header(&value) || path.is_some_and(traex::is_trace_path) {
+        return Ok(AdapterKind::Traex);
+    }
     if record_type == "session"
         && value.get("createdAt").is_none()
         && value.get("id").and_then(Value::as_str).is_some()
@@ -72,6 +93,12 @@ pub(crate) fn detect_at(bytes: &[u8], path: Option<&Path>) -> Result<AdapterKind
     // Claude Code stamps the session on nearly every record, including the
     // control-plane ones a file can open with. Subagent launch and fork
     // context records name the agent instead.
+    if workbuddy::is_record(&value)
+        || (path.is_some_and(workbuddy::is_trace_path)
+            && value.get("sessionId").and_then(Value::as_str).is_some())
+    {
+        return Ok(AdapterKind::Workbuddy);
+    }
     if value.get("sessionId").and_then(Value::as_str).is_some() {
         return Ok(AdapterKind::Claude);
     }
@@ -102,6 +129,8 @@ pub(crate) fn record_facts(adapter: AdapterKind, value: &Value) -> RecordFacts {
         AdapterKind::Dsh => dsh::record_facts(value),
         AdapterKind::Claude => super::runtime::claude::record_facts(value),
         AdapterKind::Antigravity => antigravity::record_facts(value),
+        AdapterKind::Traex => traex::record_facts(value),
+        AdapterKind::Workbuddy => workbuddy::record_facts(value),
     }
 }
 
@@ -119,6 +148,8 @@ pub(crate) enum Projector {
     Dsh(Box<DshProjector>),
     Claude(Box<ClaudeProjector>),
     Antigravity(Box<AntigravityProjector>),
+    Traex(Box<TraexProjector>),
+    Workbuddy(Box<WorkbuddyProjector>),
 }
 
 impl Projector {
@@ -134,6 +165,10 @@ impl Projector {
                 };
                 Self::Antigravity(Box::new(AntigravityProjector::new(id, max_text_bytes)))
             }
+            AdapterKind::Traex => Self::Traex(Box::new(TraexProjector::new(max_text_bytes))),
+            AdapterKind::Workbuddy => {
+                Self::Workbuddy(Box::new(WorkbuddyProjector::new(max_text_bytes)))
+            }
         })
     }
 
@@ -144,6 +179,8 @@ impl Projector {
             Self::Dsh(projector) => projector.push(seq, value),
             Self::Claude(projector) => projector.push(seq, value),
             Self::Antigravity(projector) => projector.push(seq, value),
+            Self::Traex(projector) => projector.push(seq, value),
+            Self::Workbuddy(projector) => projector.push(seq, value),
         }
     }
 
@@ -154,7 +191,8 @@ impl Projector {
         match self {
             Self::Codex(projector) => projector.can_skip_prefix_record(bytes),
             Self::Antigravity(projector) => projector.can_skip_prefix_record(bytes),
-            Self::Pi(_) | Self::Claude(_) | Self::Dsh(_) => false,
+            Self::Traex(projector) => projector.can_skip_prefix_record(bytes),
+            Self::Pi(_) | Self::Claude(_) | Self::Dsh(_) | Self::Workbuddy(_) => false,
         }
     }
 
@@ -167,6 +205,8 @@ impl Projector {
             Self::Dsh(projector) => projector.drain_completed(),
             Self::Claude(projector) => projector.drain_completed(),
             Self::Antigravity(_) => Vec::new(),
+            Self::Traex(projector) => projector.drain_completed(),
+            Self::Workbuddy(projector) => projector.drain_completed(),
         }
     }
 
@@ -177,6 +217,8 @@ impl Projector {
             Self::Dsh(projector) => projector.finish(),
             Self::Claude(projector) => projector.finish(),
             Self::Antigravity(projector) => vec![projector.finish()],
+            Self::Traex(projector) => projector.finish(),
+            Self::Workbuddy(projector) => projector.finish(),
         }
     }
 }
@@ -211,6 +253,8 @@ mod tests {
             br#"{"type":"user","sessionId":"s","uuid":"u","message":{"role":"user"}}"#.as_slice(),
             br#"{"type":"mode","mode":"default","sessionId":"s"}"#.as_slice(),
             br#"{"type":"queue-operation","operation":"add","sessionId":"s"}"#.as_slice(),
+            br#"{"type":"file-history-snapshot","sessionId":"s"}"#.as_slice(),
+            br#"{"type":"custom-title","sessionId":"s","customTitle":"Session"}"#.as_slice(),
         ] {
             assert_eq!(detect(opening).unwrap(), AdapterKind::Claude);
         }
@@ -218,6 +262,59 @@ mod tests {
         assert_eq!(
             detect(br#"{"type":"started","key":"v2:a","agentId":"a1"}"#).unwrap(),
             AdapterKind::Claude
+        );
+    }
+
+    #[test]
+    fn detects_workbuddy_shapes_and_uses_native_paths_for_shared_bookkeeping() {
+        for opening in [
+            br#"{"type":"message","role":"user","sessionId":"s","content":[]}"#.as_slice(),
+            br#"{"type":"function_call","sessionId":"s","name":"Bash"}"#.as_slice(),
+            br#"{"type":"custom-title","sessionId":"s","title":"Session"}"#.as_slice(),
+            br#"{"type":"ai-title","sessionId":"s","content":"Session"}"#.as_slice(),
+            br#"{"type":"topic","sessionId":"s","text":"Session"}"#.as_slice(),
+        ] {
+            assert_eq!(detect(opening).unwrap(), AdapterKind::Workbuddy);
+        }
+        for root in [".workbuddy", ".workbuddy-ai", ".codebuddy"] {
+            let path =
+                std::path::PathBuf::from(format!("/home/user/{root}/projects/repo/session.jsonl"));
+            for opening in [
+                br#"{"type":"file-history-snapshot","sessionId":"s"}"#.as_slice(),
+                br#"{"type":"custom-title","sessionId":"s"}"#.as_slice(),
+                br#"{"type":"turn-metrics","sessionId":"s"}"#.as_slice(),
+            ] {
+                assert_eq!(
+                    super::detect_at(opening, Some(&path)).unwrap(),
+                    AdapterKind::Workbuddy
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_control_types_alone_do_not_identify_workbuddy() {
+        for opening in [
+            br#"{"type":"custom-title","sessionId":"s"}"#.as_slice(),
+            br#"{"type":"ai-title","sessionId":"s","title":42}"#.as_slice(),
+            br#"{"type":"topic","sessionId":"s","content":[]}"#.as_slice(),
+            br#"{"type":"turn-metrics","sessionId":"s"}"#.as_slice(),
+            br#"{"type":"custom-title","sessionId":"s","customTitle":"Claude title","title":"Ambiguous title"}"#.as_slice(),
+        ] {
+            assert_eq!(detect(opening).unwrap(), AdapterKind::Claude);
+            assert_eq!(
+                super::detect_at(
+                    opening,
+                    Some(std::path::Path::new("/home/user/.claude/projects/repo/session.jsonl"))
+                )
+                .unwrap(),
+                AdapterKind::Claude
+            );
+        }
+        assert!(detect(br#"{"type":"custom-title","title":"Session"}"#).is_err());
+        assert_ne!(
+            detect(br#"{"type":"custom-title","sessionId":"","title":"Session"}"#).unwrap(),
+            AdapterKind::Workbuddy
         );
     }
 

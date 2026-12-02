@@ -975,7 +975,7 @@ enum SessionCommand {
 
 #[derive(Debug, Args)]
 struct MetadataTarget {
-    /// Runtime owning the native identity: codex, pi, claude, antigravity or dsh
+    /// Runtime owning the native identity: codex, pi, claude, antigravity, dsh, traex or workbuddy
     #[arg(long)]
     runtime: String,
     /// Stable Runtime-native Session id; not the index-local integer `session_id`
