@@ -670,3 +670,103 @@ fn images_context_models_and_tool_languages_retain_only_declared_facts() {
         assert!(workdir.is_none());
     }
 }
+
+#[test]
+fn tool_result_surface_replacements_are_deduplicated_and_persistent_shell_markers_parse() {
+    let mut replaced = event(
+        "tool/result",
+        json!({
+            "turn": 1,
+            "step": 1,
+            "message": {
+                "toolCallId": "c0",
+                "isError": false,
+                "content": [{"type": "text", "text": "pruned head...[omitted]...tail"}]
+            }
+        }),
+    );
+    replaced["surfaceOp"] = json!({"op": "replace", "startSeq": 3, "endSeq": 3});
+    replaced["sourceEventSeqs"] = json!([3]);
+
+    let s = project(vec![
+        event("turn/start", json!({"turn": 1})),
+        event(
+            "tool/call",
+            json!({"turn": 1, "callId": "c0", "name": "bash", "arguments": "{\"command\":\"echo ok\"}"}),
+        ),
+        {
+            let mut original = event(
+                "tool/result",
+                json!({
+                    "turn": 1,
+                    "step": 1,
+                    "message": {
+                        "toolCallId": "c0",
+                        "isError": false,
+                        "content": [{"type": "text", "text": "ok\n[Command finished with exit code 0]"}]
+                    }
+                }),
+            );
+            original["surfaceOp"] = json!("append");
+            original
+        },
+        event(
+            "turn/end",
+            json!({"turn": 1, "reason": {"kind": "completed"}}),
+        ),
+        event("turn/start", json!({"turn": 2})),
+        event(
+            "compaction/prune",
+            json!({"shadowedRange": {"start": 3, "end": 3}, "shadowedSeqs": [3], "shadowedTokenCount": 500}),
+        ),
+        replaced,
+        event(
+            "tool/call",
+            json!({"turn": 2, "callId": "c1", "name": "bash", "arguments": "{\"command\":\"false\"}"}),
+        ),
+        event(
+            "tool/result",
+            json!({"turn": 2, "message": {"toolCallId": "c1", "isError": false, "content": [{"type": "text", "text": "err\n[Command finished with exit code 4]"}]}}),
+        ),
+        event(
+            "tool/call",
+            json!({"turn": 2, "callId": "c2", "name": "pwsh", "arguments": "{\"command\":\"exit 2\"}"}),
+        ),
+        event(
+            "tool/result",
+            json!({"turn": 2, "message": {"toolCallId": "c2", "isError": false, "content": [{"type": "text", "text": "[shell exited: code 2]"}]}}),
+        ),
+        event(
+            "tool/call",
+            json!({"turn": 2, "callId": "c3", "name": "bash", "arguments": "{\"command\":\"kill -TERM $$\"}"}),
+        ),
+        event(
+            "tool/result",
+            json!({"turn": 2, "message": {"toolCallId": "c3", "isError": false, "content": [{"type": "text", "text": "[shell killed by signal: SIGTERM]"}]}}),
+        ),
+    ]);
+
+    // Replacement tool/result must not emit a duplicate session-level or loop-level tool.output.
+    assert!(s.items.is_empty());
+    assert_eq!(s.loops.len(), 2);
+    assert_eq!(s.loops[0].items.len(), 2);
+    assert_eq!(s.loops[1].items.len(), 6);
+
+    let ItemDetail::ToolOutput { facts, .. } = &s.loops[0].items[1].detail else {
+        panic!("expected loop 0 tool.output");
+    };
+    assert_eq!(facts.exit_code, Some(0));
+    assert_eq!(facts.nonzero_exit, Some(false));
+
+    for (idx, expected_code, expected_failed) in [
+        (1, Some(4), Some(true)),
+        (3, Some(2), Some(true)),
+        (5, None, Some(true)),
+    ] {
+        let ItemDetail::ToolOutput { facts, .. } = &s.loops[1].items[idx].detail else {
+            panic!("expected loop 1 tool.output at {idx}");
+        };
+        assert_eq!(facts.exit_code, expected_code, "idx={idx}");
+        assert_eq!(facts.nonzero_exit, expected_failed, "idx={idx}");
+    }
+}

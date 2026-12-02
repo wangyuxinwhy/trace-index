@@ -22,6 +22,10 @@ All notable public changes to Trace Index are documented here.
 - Tighten default scan budgets across built-in templates (`search-items`: 15×200, `session-transcript`: 40×400, `item-context`: window=4×400) and omit repeated `runtime`/`native_id` columns on single-session `search-items` and `search-tool-outputs` queries while keeping the uniform 64 KiB output budget.
 - Clarify FTS exclusion and short/punctuation-split literal hints (`search-tool-outputs`, `search-items -p query='<word>' -p contains='<literal>'`) and fix the `--format` CLI error hint to reflect `docs get --output json|markdown`.
 
+### Fixed
+
+- Deduplicate DSH v4 `tool/result` surface replacements (`surfaceOp: { op: "replace", ... }`, emitted by `compaction/prune`) so pruned model-view copies remain physical `records` without projecting duplicate `tool.output` items, and recognize DSH persistent-shell exit markers (`[Command finished with exit code N]`, `[shell exited: code N]`, `[shell killed by signal: ...]`).
+
 ## [0.7.0] - 2026-11-30
 
 ### Added
