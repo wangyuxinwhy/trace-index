@@ -14,6 +14,7 @@
 //!   `CI`, and `config.toml` `update_check = false`, cache results for 24h,
 //!   and emit a 1-line stderr notice ONLY when stderr is an interactive TTY.
 
+pub(crate) mod agent;
 mod sha256;
 
 use std::cmp::Ordering;
@@ -406,9 +407,9 @@ fn download_verify_and_replace(
     let archive_path = staging.path().join(&archive_name);
     let checksum_path = staging.path().join(format!("{archive_name}.sha256"));
 
-    curl_download(&archive_url, &archive_path, allow_http, 10, 120)
+    curl_download(&archive_url, &archive_path, allow_http, 10, 120, None)
         .with_context(|| format!("failed to download release archive {archive_url}"))?;
-    curl_download(&checksum_url, &checksum_path, allow_http, 10, 30)
+    curl_download(&checksum_url, &checksum_path, allow_http, 10, 30, None)
         .with_context(|| format!("failed to download checksum {checksum_url}"))?;
 
     let checksum_text =
@@ -584,7 +585,14 @@ fn fetch_latest_version(
     let url = format!("{base_url}/latest/download/latest");
     let dir = tempdir().context("failed to create temp dir for version check")?;
     let out = dir.path().join("latest");
-    curl_download(&url, &out, allow_http, connect_timeout_secs, max_time_secs)?;
+    curl_download(
+        &url,
+        &out,
+        allow_http,
+        connect_timeout_secs,
+        max_time_secs,
+        None,
+    )?;
     let raw = fs::read_to_string(&out).context("failed to read latest version response")?;
     normalize_release_version(&raw)
 }
@@ -595,12 +603,16 @@ fn curl_download(
     allow_http: bool,
     connect_timeout_secs: u64,
     max_time_secs: u64,
+    max_bytes: Option<u64>,
 ) -> Result<()> {
     let mut cmd = Command::new("curl");
     if allow_http {
         cmd.args(["--proto", "=http,https", "--proto-redir", "=http,https"]);
     } else {
         cmd.args(["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"]);
+    }
+    if let Some(max_bytes) = max_bytes {
+        cmd.args(["--max-filesize", &max_bytes.to_string()]);
     }
     let output = cmd
         .args([
@@ -784,7 +796,7 @@ fn read_cache(path: &Path) -> Option<CachedUpdateCheck> {
     serde_json::from_str(&raw).ok()
 }
 
-fn write_cache(path: &Path, entry: &CachedUpdateCheck) -> Result<()> {
+fn write_cache(path: &Path, entry: &impl Serialize) -> Result<()> {
     let parent = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => {
             fs::create_dir_all(dir)?;

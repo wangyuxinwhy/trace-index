@@ -1,0 +1,49 @@
+[
+  {
+    "capability_id": "search-tool-outputs",
+    "introduced_in": "0.8.0",
+    "audience": "all",
+    "summary": "Search historical tool outputs together with their calling tools."
+  },
+  {
+    "capability_id": "session-loops",
+    "introduced_in": "0.8.0",
+    "audience": "all",
+    "summary": "Locate relevant turns before reading a long session transcript."
+  },
+  {
+    "capability_id": "read-items",
+    "introduced_in": "0.8.0",
+    "audience": "all",
+    "summary": "Read the exact text of selected trace items with bounded output."
+  },
+  {
+    "capability_id": "dsh",
+    "introduced_in": "0.8.0",
+    "audience": "runtime",
+    "runtime": "dsh",
+    "trace_roots": [".dsh/sessions"],
+    "summary": "Index DeepSeek Harness v4 traces."
+  },
+  {
+    "capability_id": "traex",
+    "introduced_in": "0.8.0",
+    "audience": "runtime",
+    "runtime": "traex",
+    "trace_roots": [".trae/cli/sessions"],
+    "summary": "Index native TraeX sessions and their history updates."
+  },
+  {
+    "capability_id": "workbuddy",
+    "introduced_in": "0.8.0",
+    "audience": "runtime",
+    "runtime": "workbuddy",
+    "trace_roots": [".workbuddy/projects", ".workbuddy-ai/projects", ".codebuddy/projects"],
+    "summary": "Index WorkBuddy and CodeBuddy traces with correlated tool results."
+  },
+  {
+    "capability_id": "agent-update-notices",
+    "audience": "all",
+    "summary": "Discover published Trace Index capabilities relevant to an Agent's current work."
+  }
+]

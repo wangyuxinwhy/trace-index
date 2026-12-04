@@ -113,10 +113,20 @@ jobs:
           path: dist/v${{ needs.validate.outputs.version }}
           merge-multiple: true
       - name: Assemble and verify release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          capability_args=()
+          if [ -f release/changes.json ]; then
+            capability_args=(
+              --release-tag "${{ needs.validate.outputs.tag }}"
+              --published-repo "$GITHUB_REPOSITORY"
+            )
+          fi
           scripts/assemble-release.sh \
             --dist-root dist \
             --version "${{ needs.validate.outputs.version }}" \
+            "${capability_args[@]}" \
             --require-target x86_64-unknown-linux-gnu \
             --require-target x86_64-unknown-linux-musl \
             --require-target x86_64-apple-darwin \
