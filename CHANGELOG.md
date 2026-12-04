@@ -2,6 +2,13 @@
 
 All notable public changes to Trace Index are documented here.
 
+## [Unreleased]
+
+- Add cached Agent update checks that match published capabilities to trace
+  investigation tasks and local Runtime evidence, with per-release acknowledgement.
+- Export the compiled capability inventory through `schema capabilities` and
+  verify it against each native release artifact before recommending upgrades.
+
 ## [0.8.0] - 2026-12-02
 
 ### Added

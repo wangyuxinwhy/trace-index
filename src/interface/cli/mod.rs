@@ -21,6 +21,11 @@ pub(crate) const ROOT_AFTER_HELP: &str = r"Start here (for Agents):
   trace-index query template run session-transcript -p session=<ID> --format tsv
   trace-index docs get start-here
   trace-index schema list
+  trace-index schema capabilities
+
+  Optional on first use per session: `trace-index update --check --cached`
+  reports relevant release capabilities. A missing or stale cache can trigger
+  a network request and a local cache write. Skip this check for offline work.
 
   Built-in templates (* = required; run `query template show <NAME>` for full params/SQL):
     recent-sessions      List recently active sessions (runtime, cwd, since, until)
@@ -191,17 +196,43 @@ Example:
   trace-index index watch uninstall";
 
 const UPDATE_AFTER_HELP: &str = r"Behavior:
-  Checks GitHub Releases (or TRACE_INDEX_DIST_BASE_URL / --base-url) for a
-  newer trace-index version and, unless --check is passed, downloads the
-  platform archive, verifies its SHA-256 digest, archive contents, and
-  --version output, then atomically replaces the current executable.
+  In upgrade mode, checks GitHub Releases (or TRACE_INDEX_DIST_BASE_URL /
+  --base-url), downloads the platform archive, verifies its SHA-256 digest,
+  archive contents, and --version output, then atomically replaces the
+  current executable. --check only inspects the release and can write a cache.
   Detects Cargo/Homebrew installs and reports package-manager upgrade
   instructions unless --force is passed. Updates the 24h local cache used
   by passive update hints on `index status` and `config check` (disable passive
   checks with TRACE_INDEX_NO_UPDATE_CHECK=1 or `update_check = false`).
 
+  Inspect installed capabilities offline with `schema capabilities`.
+  Agents: use --check --cached for data.changes and data.should_notify. This uses a
+  one-hour cache (five minutes after failure), respects passive-check opt-outs,
+  and reports unavailable metadata without blocking a trace query. Use the
+  exact published capability ID or canonical Runtime key with --capability
+  or --runtime. For task matches, look for requested_capability or
+  requested_runtime in data.changes[].reason. Other matches may be general
+  updates. Use --refresh after finding a missing capability.
+  data.requested_support reports installed and latest_release support and
+  first_verified_release when known. A null latest_release means unknown.
+  A recommended version requires an installable release. For task checks,
+  it must support every requirement and add at least one missing capability.
+  For general checks, it must include a matching change.
+  data.runtime_discovery_incomplete means the bounded probe of standard
+  HOME-relative Runtime roots could not establish complete coverage.
+  Before showing a notice, use --claim with data.latest_version and show it
+  only if data.claimed is true. After display, use --acknowledge with that
+  version and --claim-token from data.claim_token. Claims expire after five
+  minutes. Use the same executable, distribution, and cache for all three
+  calls. Agents sharing those settings deduplicate delivery by release.
+  Claiming and acknowledgement do not contact the release source.
+  The default distribution may include an upgrade command in checked results.
+
 Examples:
   trace-index update --check
+  trace-index update --check --cached
+  trace-index update --claim <RELEASE_VERSION>
+  trace-index update --acknowledge <RELEASE_VERSION> --claim-token <TOKEN>
   trace-index update
   trace-index update --version 0.8.0";
 
@@ -394,7 +425,7 @@ enum Command {
         command: IndexCommand,
     },
 
-    /// Describe the stable public SQL query contract.
+    /// Describe the public SQL query contract and compiled capabilities.
     Schema {
         #[command(subcommand)]
         command: SchemaCommand,
@@ -424,10 +455,42 @@ enum Command {
 }
 
 #[derive(Debug, Args)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Clap validates independent CLI switches"
+)]
 pub(crate) struct UpdateArgs {
     /// Only check for a newer release without downloading or replacing the binary.
     #[arg(long)]
     pub(crate) check: bool,
+
+    /// Match published capabilities using a bounded, cached release check.
+    #[arg(long, requires = "check", conflicts_with_all = ["version", "force"])]
+    pub(crate) cached: bool,
+
+    /// Fetch release metadata even if the Agent update cache is fresh.
+    #[arg(long, requires = "cached")]
+    pub(crate) refresh: bool,
+
+    /// Include an update that adds the capability required for the current task.
+    #[arg(long, requires = "cached", value_name = "ID")]
+    pub(crate) capability: Option<String>,
+
+    /// Include an update that adds this Runtime required for the current task.
+    #[arg(long, requires = "cached", value_name = "NAME")]
+    pub(crate) runtime: Option<String>,
+
+    /// Atomically reserve a release notice before displaying it.
+    #[arg(long, conflicts_with_all = ["check", "version", "force", "acknowledge"], value_name = "VERSION")]
+    pub(crate) claim: Option<String>,
+
+    /// Record that the Agent displayed a claimed release notice.
+    #[arg(long, requires = "claim_token", conflicts_with_all = ["check", "version", "force"], value_name = "VERSION")]
+    pub(crate) acknowledge: Option<String>,
+
+    /// Token returned by the claim for the same release source and version.
+    #[arg(long, requires = "acknowledge", value_name = "TOKEN")]
+    pub(crate) claim_token: Option<String>,
 
     /// Install a specific release version instead of the latest published release.
     #[arg(long, value_name = "VERSION")]
@@ -677,6 +740,9 @@ struct IndexSyncArgs {
 enum SchemaCommand {
     /// List public SQL relations and their descriptions.
     List,
+
+    /// List compiled query templates, Runtimes, and features without opening an index.
+    Capabilities,
 
     /// Get one or more public SQL relations' schemas.
     #[command(after_help = SCHEMA_GET_AFTER_HELP)]

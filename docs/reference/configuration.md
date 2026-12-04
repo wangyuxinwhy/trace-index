@@ -33,7 +33,7 @@ Fields:
 - `schema_version`: configuration contract version. It defaults to `1` for compatibility with files created before this field existed; new files write it explicitly.
 - `database`: optional path to the rebuildable SQLite index.
 - `metadata_database`: optional path to independent persistent caller-owned Session metadata. It is not derived from `database` or `--db`.
-- `update_check`: optional boolean controlling passive 24-hour cached update checks on `index status` and `config check` (defaults to `true`; also disabled when `TRACE_INDEX_NO_UPDATE_CHECK=1` or `CI` is set). Read queries (`query`, `schema`, `docs`, `record`, `asset`, `session`) and `index sync` never perform update checks or emit update notices. Older CLI versions reject `update_check` under the unknown-field rule.
+- `update_check`: optional boolean controlling passive checks on `index status` and `config check` and Agent checks through `update --check --cached` (defaults to `true`; also disabled when `TRACE_INDEX_NO_UPDATE_CHECK=1` or `CI` is set). Read queries (`query`, `schema`, `docs`, `record`, `asset`, `session`) and `index sync` never perform update checks or emit update notices. Older CLI versions reject `update_check` under the unknown-field rule.
 - `indexing.max_indexed_record_bytes`: maximum bytes retained and parsed for one JSONL Record. The built-in value is `16777216`.
 - `indexing.max_published_text_bytes`: maximum UTF-8 bytes published for one Semantic text value. The built-in value is `65536`.
 - `roots`: zero or more Source files or directories recursively searched for `.jsonl` and supported Zstandard-compressed Sources (see [Supported Trace Formats](supported-traces.md)).

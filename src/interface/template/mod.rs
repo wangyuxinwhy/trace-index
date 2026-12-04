@@ -45,6 +45,10 @@ const BUILTIN_SOURCES: &[(&str, &str)] = &[
     ),
 ];
 
+pub(crate) fn builtin_names() -> impl Iterator<Item = &'static str> {
+    BUILTIN_SOURCES.iter().map(|(name, _)| *name)
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TemplateOrigin {

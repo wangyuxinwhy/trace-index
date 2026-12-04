@@ -10,6 +10,7 @@ Package one already-built trace-index binary and write:
 
   DIR/vVERSION/trace-index-vVERSION-TARGET.tar.gz
   DIR/vVERSION/trace-index-vVERSION-TARGET.tar.gz.sha256
+  DIR/vVERSION/trace-index-vVERSION-TARGET.tar.gz.capabilities.json (native checks)
 
 VERSION defaults to the version reported by the binary. Cross-compilation callers
 may pass both --version and --skip-binary-version-check when the build host cannot
@@ -124,9 +125,18 @@ install -m 0755 "$BINARY" "$STAGING/trace-index"
 install -m 0644 "$REPO_ROOT/LICENSE" "$STAGING/LICENSE"
 
 rm -f "$ARCHIVE" "$CHECKSUM"
+if [ "$SKIP_BINARY_VERSION_CHECK" -eq 0 ]; then
+    "$STAGING/trace-index" schema capabilities > "$STAGING/capabilities.json"
+fi
 COPYFILE_DISABLE=1 tar -C "$STAGING" -cf - LICENSE trace-index | gzip -n > "$ARCHIVE"
 
 HASH="$(sha256_file "$ARCHIVE" | tr 'A-F' 'a-f')"
 printf '%s  %s\n' "$HASH" "$ARCHIVE_NAME" > "$CHECKSUM"
+
+if [ "$SKIP_BINARY_VERSION_CHECK" -eq 0 ]; then
+    mv -f "$STAGING/capabilities.json" "$ARCHIVE.capabilities.json"
+else
+    rm -f "$ARCHIVE.capabilities.json"
+fi
 
 echo "$ARCHIVE"
