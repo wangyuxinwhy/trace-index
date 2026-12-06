@@ -1967,10 +1967,19 @@ struct SnapshotItem {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+struct SnapshotLoop {
+    ordinal: i64,
+    session_position: i64,
+    model: Option<String>,
+    usage: Option<String>,
+    start_seq: i64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct FullDbSnapshot {
     sources: Vec<(String, i64, i64, String, String)>,
     records: Vec<SnapshotRecord>,
-    loops: Vec<(i64, i64, Option<String>, i64)>,
+    loops: Vec<SnapshotLoop>,
     items: Vec<SnapshotItem>,
     search_hits: Vec<String>,
     term_hits: Vec<String>,
@@ -2055,13 +2064,21 @@ fn snapshot_antigravity_db(store: &Store) -> FullDbSnapshot {
         .expect("collect records");
     let loops = conn
         .prepare(
-            "SELECT l.ordinal, l.session_position, l.model, r.seq
+            "SELECT l.ordinal, l.session_position, l.model, l.usage, r.seq
                FROM domain_loops l
                JOIN trace_records r ON r.id = l.start_record_id
               ORDER BY l.ordinal",
         )
         .expect("prep loops")
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .query_map([], |r| {
+            Ok(SnapshotLoop {
+                ordinal: r.get(0)?,
+                session_position: r.get(1)?,
+                model: r.get(2)?,
+                usage: r.get(3)?,
+                start_seq: r.get(4)?,
+            })
+        })
         .expect("query loops")
         .collect::<Result<_, _>>()
         .expect("collect loops");
@@ -2247,6 +2264,201 @@ fn antigravity_tail_append_matches_full_rebuild_across_all_step_shapes() {
     let rebuilt = index_paths(&mut inc, std::slice::from_ref(&trace), &opts).expect("rebuild");
     assert_eq!(rebuilt.rebuilt_files, 1);
     assert_eq!(rebuilt.source_results[0].action, "rebuilt");
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "end-to-end Antigravity usage tail test verifies empty->some fallback, incremental addition, checkpoint tokens, nulling on incomplete, and incomplete->some fallback"
+)]
+fn antigravity_tail_append_matches_full_rebuild_for_loop_usage_transitions() {
+    use std::io::Write as _;
+
+    let traces = tempdir().expect("trace dir");
+    let logs = traces
+        .path()
+        .join("brain")
+        .join("22222222-3333-4444-5555-666666666666")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&logs).expect("create logs dir");
+    let trace = logs.join("transcript_full.jsonl");
+
+    let db_dir = tempdir().expect("db dir");
+    let mut inc = Store::open(&db_dir.path().join("inc.sqlite")).expect("open inc");
+    let opts = options(false);
+
+    let assert_matches_fresh = |inc: &Store, stage: &str| {
+        let mut fresh =
+            Store::open(&db_dir.path().join(format!("fresh-{stage}.sqlite"))).expect("open fresh");
+        let _ = index_paths(&mut fresh, std::slice::from_ref(&trace), &opts).expect("fresh build");
+        assert_eq!(
+            snapshot_antigravity_db(inc),
+            snapshot_antigravity_db(&fresh),
+            "stage {stage} diverged from fresh build"
+        );
+    };
+
+    // Stage 1: bare USER_INPUT (Loop 0 has stored usage = NULL).
+    write_jsonl(
+        &trace,
+        &[json!({
+            "step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+            "status": "DONE", "created_at": "2026-12-02T01:00:00Z",
+            "content": "verify_tail usage stage 1"
+        })],
+    );
+    let _ = index_paths(&mut inc, std::slice::from_ref(&trace), &opts).expect("stage 1");
+    assert_matches_fresh(&inc, "1");
+
+    // Stage 2: append first token-bearing PLANNER_RESPONSE (stored NULL + Add -> fallback resolves cleanly).
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(&trace)
+        .expect("open append");
+    writeln!(
+        f,
+        "{}",
+        json!({
+            "step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE",
+            "status": "DONE", "created_at": "2026-12-02T01:00:01Z",
+            "model": "gemini-4-neon-high", "content": "step 1 verify_tail",
+            "input_tokens": 100, "cache_read_tokens": 400, "output_tokens": 20
+        })
+    )
+    .expect("append stage 2");
+    let r2 = index_paths(&mut inc, std::slice::from_ref(&trace), &opts).expect("stage 2");
+    assert_eq!(r2.source_results[0].action, "appended");
+    assert_matches_fresh(&inc, "2");
+
+    // Stage 3: append second PLANNER_RESPONSE + token-bearing CHECKPOINT (fast path merges usage).
+    writeln!(
+        f,
+        "{}",
+        json!({
+            "step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE",
+            "status": "DONE", "created_at": "2026-12-02T01:00:02Z",
+            "model": "gemini-4-neon-high", "content": "step 2 verify_tail",
+            "input_tokens": 50, "cache_read_tokens": 520, "output_tokens": 30
+        })
+    )
+    .expect("append stage 3 planner");
+    writeln!(
+        f,
+        "{}",
+        json!({
+            "step_index": 3, "source": "SYSTEM", "type": "CHECKPOINT",
+            "status": "DONE", "created_at": "2026-12-02T01:00:03Z",
+            "content": "compacted",
+            "input_tokens": 10, "cache_read_tokens": 500, "output_tokens": 5
+        })
+    )
+    .expect("append stage 3 checkpoint");
+    let r3 = index_paths(&mut inc, std::slice::from_ref(&trace), &opts).expect("stage 3");
+    assert_eq!(r3.source_results[0].action, "appended");
+    assert_matches_fresh(&inc, "3");
+    let loop0_usage: Option<String> = inc
+        .connection()
+        .query_row(
+            "SELECT usage FROM domain_loops WHERE ordinal = 0",
+            [],
+            |row| row.get(0),
+        )
+        .expect("query loop0 usage");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(loop0_usage.as_deref().unwrap()).unwrap(),
+        json!({"input": 1580, "cached": 1420, "output": 55})
+    );
+
+    // Stage 4: append token-free CHECKPOINT -> usage stays unchanged.
+    writeln!(
+        f,
+        "{}",
+        json!({
+            "step_index": 4, "source": "SYSTEM", "type": "CHECKPOINT",
+            "status": "DONE", "created_at": "2026-12-02T01:00:04Z",
+            "content": "token-free"
+        })
+    )
+    .expect("append stage 4");
+    let r4 = index_paths(&mut inc, std::slice::from_ref(&trace), &opts).expect("stage 4");
+    assert_eq!(r4.source_results[0].action, "appended");
+    assert_matches_fresh(&inc, "4");
+
+    // Stage 5: append PLANNER_RESPONSE without token counts -> nulls Loop 0 usage.
+    writeln!(
+        f,
+        "{}",
+        json!({
+            "step_index": 5, "source": "MODEL", "type": "PLANNER_RESPONSE",
+            "status": "DONE", "created_at": "2026-12-02T01:00:05Z",
+            "model": "gemini-4-neon-high", "content": "missing usage verify_tail"
+        })
+    )
+    .expect("append stage 5");
+    let r5 = index_paths(&mut inc, std::slice::from_ref(&trace), &opts).expect("stage 5");
+    assert_eq!(r5.source_results[0].action, "appended");
+    assert_matches_fresh(&inc, "5");
+    let loop0_after_incomplete: Option<String> = inc
+        .connection()
+        .query_row(
+            "SELECT usage FROM domain_loops WHERE ordinal = 0",
+            [],
+            |row| row.get(0),
+        )
+        .expect("query loop0 incomplete");
+    assert_eq!(loop0_after_incomplete, None);
+
+    // Stage 6: append another token-bearing PLANNER_RESPONSE to Loop 0 (must stay NULL via fallback!)
+    // plus Loop 1 with complete usage.
+    writeln!(
+        f,
+        "{}",
+        json!({
+            "step_index": 6, "source": "MODEL", "type": "PLANNER_RESPONSE",
+            "status": "DONE", "created_at": "2026-12-02T01:00:06Z",
+            "model": "gemini-4-neon-high", "content": "late usage verify_tail",
+            "input_tokens": 12, "cache_read_tokens": 34, "output_tokens": 5
+        })
+    )
+    .expect("append stage 6 loop0");
+    writeln!(
+        f,
+        "{}",
+        json!({
+            "step_index": 7, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+            "status": "DONE", "created_at": "2026-12-02T01:00:07Z",
+            "content": "loop 1 verify_tail"
+        })
+    )
+    .expect("append stage 6 user1");
+    writeln!(
+        f,
+        "{}",
+        json!({
+            "step_index": 8, "source": "MODEL", "type": "PLANNER_RESPONSE",
+            "status": "DONE", "created_at": "2026-12-02T01:00:08Z",
+            "model": "gemini-4-neon-high", "content": "loop 1 answer verify_tail",
+            "input_tokens": 25, "cache_read_tokens": 75, "output_tokens": 9
+        })
+    )
+    .expect("append stage 6 loop1");
+    let r6 = index_paths(&mut inc, std::slice::from_ref(&trace), &opts).expect("stage 6");
+    assert_eq!(r6.source_results[0].action, "appended");
+    assert_matches_fresh(&inc, "6");
+
+    let loop1_usage: Option<String> = inc
+        .connection()
+        .query_row(
+            "SELECT usage FROM domain_loops WHERE ordinal = 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("query loop1 usage");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(loop1_usage.as_deref().unwrap()).unwrap(),
+        json!({"input": 100, "cached": 75, "output": 9})
+    );
 }
 
 #[test]

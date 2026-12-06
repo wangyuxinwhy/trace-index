@@ -2,6 +2,12 @@
 
 All notable public changes to Trace Index are documented here.
 
+## [Unreleased]
+
+### Fixed
+
+- Project Antigravity CLI `loops.usage` by summing per-step `input_tokens` (uncached), `cache_read_tokens`, and `output_tokens` across `PLANNER_RESPONSE` steps and token-bearing `CHECKPOINT` steps, keeping `loops.usage` `NULL` when any model step in the Loop omits complete counts and preserving bit-exact incremental `O(tail)` append parity.
+
 ## [0.8.0] - 2026-12-02
 
 ### Added

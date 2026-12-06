@@ -37,7 +37,9 @@ use crate::storage::db::{
     IndexingPolicy, SourceState, Store, display_database_path, source_state, to_sql_i64,
 };
 use crate::storage::persist::{clear_projection, write_session};
-use crate::storage::persist_diff::{IncrementalSyncOptions, append_antigravity_tail, sync_session};
+use crate::storage::persist_diff::{
+    IncrementalSyncOptions, append_antigravity_tail, can_append_antigravity_tail, sync_session,
+};
 
 pub(super) const MAX_ADAPTER_DETECTION_BYTES: usize = 1024 * 1024;
 
@@ -1015,6 +1017,12 @@ fn commit_antigravity_tail(
         .context("failed to start index transaction")?;
     if !source_state_matches_snapshot(source_state(&transaction, path_string)?.as_ref(), existing)
         || antigravity_replacement(&transaction, opened.adapter, &discovered.path)?.is_some()
+        || !can_append_antigravity_tail(
+            &transaction,
+            existing.id,
+            &prepared.session_uuid,
+            &prepared.delta,
+        )?
     {
         return Ok(None);
     }

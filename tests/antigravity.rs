@@ -192,3 +192,81 @@ fn assert_incremental(root: &Path, brain: &Path, full: &Path) {
         json!([{"n":4}])
     );
 }
+
+#[test]
+fn projects_antigravity_loop_usage_and_keeps_incomplete_loops_null() {
+    let temporary = TempDir::new().unwrap();
+    let root = temporary.path();
+    let brain = root.join("brain");
+    let logs = brain.join(ID).join(".system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    let full = logs.join("transcript_full.jsonl");
+
+    let trace = format!(
+        "{}{}{}{}{}{}",
+        record(
+            0,
+            "USER_EXPLICIT",
+            "USER_INPUT",
+            &json!({"content": "first request"}),
+        ),
+        record(
+            1,
+            "MODEL",
+            "PLANNER_RESPONSE",
+            &json!({
+                "content": "step 1", "model": "gemini-4-neon-high",
+                "input_tokens": 1000, "cache_read_tokens": 4000, "output_tokens": 120
+            }),
+        ),
+        record(
+            2,
+            "SYSTEM",
+            "CHECKPOINT",
+            &json!({
+                "content": "summary",
+                "input_tokens": 200, "cache_read_tokens": 4800, "output_tokens": 80
+            }),
+        ),
+        record(
+            3,
+            "MODEL",
+            "PLANNER_RESPONSE",
+            &json!({
+                "content": "step 2", "model": "gemini-4-neon-high",
+                "input_tokens": 300, "cache_read_tokens": 5000, "output_tokens": 50
+            }),
+        ),
+        record(
+            4,
+            "USER_EXPLICIT",
+            "USER_INPUT",
+            &json!({"content": "second request"}),
+        ),
+        record(
+            5,
+            "MODEL",
+            "PLANNER_RESPONSE",
+            &json!({"content": "legacy step without usage", "model": "gemini-4-neon-high"}),
+        ),
+    );
+    fs::write(&full, trace).unwrap();
+    assert_eq!(sync(root, &brain)["indexed_records"], 6);
+
+    let loops = query(
+        root,
+        "SELECT session_position,
+                json_extract(usage, '$.input') AS input,
+                json_extract(usage, '$.cached') AS cached,
+                json_extract(usage, '$.output') AS output
+           FROM loops
+          ORDER BY session_position",
+    );
+    assert_eq!(
+        loops,
+        json!([
+            {"session_position": 0, "input": 15300, "cached": 13800, "output": 250},
+            {"session_position": 1, "input": null, "cached": null, "output": null}
+        ])
+    );
+}
