@@ -199,6 +199,8 @@ fn config_init_discover_adds_only_standard_roots_that_exist() {
     let antigravity = home.join(".gemini/antigravity-cli/brain");
     let dsh = home.join(".dsh/sessions");
     let traex = home.join(".trae/cli/sessions");
+    let kimi = home.join(".kimi/sessions");
+    fs::create_dir_all(&kimi).unwrap();
     let workbuddy = home.join(".workbuddy/projects");
     fs::create_dir_all(&codex).expect("create existing Codex root");
     fs::create_dir_all(&antigravity).expect("create existing Antigravity root");
@@ -218,7 +220,9 @@ fn config_init_discover_adds_only_standard_roots_that_exist() {
     let roots = initialized["data"]["config"]["roots"]
         .as_array()
         .expect("effective roots");
-    assert_eq!(roots.len(), 5);
+    assert_eq!(roots.len(), 6);
+    assert_eq!(roots[5]["label"], "kimi");
+    assert_eq!(roots[5]["path"], path_text(&kimi));
     assert_eq!(roots[0]["label"], "codex");
     assert_eq!(roots[0]["path"], path_text(&codex));
     assert_eq!(roots[1]["label"], "dsh");

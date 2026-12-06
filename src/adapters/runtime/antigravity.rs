@@ -28,7 +28,7 @@ pub(crate) fn conversation_dir(path: &Path) -> bool {
     }
     path.file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(is_uuid)
+        .is_some_and(super::is_uuid)
 }
 
 /// The producer places its conversation UUID in the transcript locator, not
@@ -50,17 +50,6 @@ pub(crate) fn transcript(path: &Path) -> Option<(String, bool)> {
     }
     let id = conversation.file_name()?.to_str()?;
     Some((id.to_ascii_lowercase(), full))
-}
-
-fn is_uuid(id: &str) -> bool {
-    id.len() == 36
-        && id.bytes().enumerate().all(|(index, byte)| {
-            if matches!(index, 8 | 13 | 18 | 23) {
-                byte == b'-'
-            } else {
-                byte.is_ascii_hexdigit()
-            }
-        })
 }
 
 pub(crate) fn is_step(value: &Value) -> bool {
@@ -586,7 +575,7 @@ impl Step<'_> {
         ItemProjection {
             seq: self.seq,
             record_seq: self.seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms: timestamp(self.value),
             semantic_role: role.to_owned(),
             basis: basis.to_owned(),

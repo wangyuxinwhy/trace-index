@@ -24,7 +24,7 @@ use super::telemetry::{IndexPhase, IndexTelemetry, PersistTable, ProgressObserve
 use super::telemetry::{NoopProgress, database_storage_bytes};
 use crate::adapters::adapter::{AdapterKind, Projector, detect_at, record_facts};
 use crate::adapters::projection::{RecordFacts, SessionProjection};
-use crate::adapters::runtime::antigravity;
+use crate::adapters::runtime::{antigravity, kimi};
 use crate::ingest::source::{
     IndexingSource, PrefixVerify, READ_BUFFER_BYTES, RecordRead, RecordReadInto,
     alternate_encodings, discover_jsonl_files, is_compressed, modified_ns, open_for_indexing,
@@ -479,7 +479,7 @@ fn plan_source_update(
         ))
         .into());
     }
-    let replaced_transcript = antigravity_replacement(transaction, opened.adapter, canonical)?;
+    let replaced_transcript = transcript_replacement(transaction, opened.adapter, canonical)?;
     let stale_projection = state.as_ref().is_some_and(|existing| {
         existing.projection_revision != opened.adapter.projection_revision()
     });
@@ -834,7 +834,7 @@ fn try_update_unchanged_tail(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .context("failed to start index transaction")?;
     if !source_state_matches_snapshot(source_state(&transaction, path_string)?.as_ref(), existing)
-        || antigravity_replacement(&transaction, opened.adapter, &discovered.path)?.is_some()
+        || transcript_replacement(&transaction, opened.adapter, &discovered.path)?.is_some()
     {
         return Ok(None);
     }
@@ -1038,7 +1038,7 @@ fn commit_antigravity_tail(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .context("failed to start index transaction")?;
     if !source_state_matches_snapshot(source_state(&transaction, path_string)?.as_ref(), existing)
-        || antigravity_replacement(&transaction, opened.adapter, &discovered.path)?.is_some()
+        || transcript_replacement(&transaction, opened.adapter, &discovered.path)?.is_some()
         || !can_append_antigravity_tail(
             &transaction,
             existing.id,
@@ -1134,7 +1134,7 @@ fn commit_append_only_scan(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .context("failed to start index transaction")?;
     if !source_state_matches_snapshot(source_state(&transaction, path_string)?.as_ref(), existing)
-        || antigravity_replacement(&transaction, opened.adapter, &discovered.path)?.is_some()
+        || transcript_replacement(&transaction, opened.adapter, &discovered.path)?.is_some()
     {
         return Ok(None);
     }
@@ -1707,15 +1707,21 @@ pub(super) fn source_status(incomplete_tail: bool) -> &'static str {
     }
 }
 
-pub(super) fn antigravity_replacement(
+pub(super) fn transcript_replacement(
     transaction: &Transaction<'_>,
     adapter: AdapterKind,
     path: &Path,
 ) -> Result<Option<i64>> {
-    if adapter != AdapterKind::Antigravity {
+    let variant = |path: &Path| match adapter {
+        AdapterKind::Antigravity => antigravity::transcript(path),
+        AdapterKind::Kimi => {
+            kimi::transcript(path).map(|locator| (locator.native_id(), locator.wire))
+        }
+        _ => None,
+    };
+    let Some((uuid, full)) = variant(path) else {
         return Ok(None);
-    }
-    let (uuid, full) = antigravity::transcript(path).context("invalid Antigravity locator")?;
+    };
     let previous = transaction
         .query_row(
             "SELECT src.id, src.path
@@ -1734,11 +1740,12 @@ pub(super) fn antigravity_replacement(
     if previous == path {
         return Ok(None);
     }
-    if full && antigravity::transcript(previous).is_some_and(|(_, full)| !full) {
+    if full && variant(previous).is_some_and(|(_, full)| !full) {
         return Ok(Some(source_id));
     }
     Err(anyhow::Error::new(UnrecognizedSource(format!(
-        "Antigravity conversation {uuid} is already indexed from {}",
+        "{} conversation {uuid} is already indexed from {}",
+        adapter.name(),
         previous.display()
     ))))
 }

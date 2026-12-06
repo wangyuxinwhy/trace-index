@@ -35,7 +35,7 @@ path = "/absolute/path/to/.codex/sessions"
 path = "/work/selected-traces"
 ```
 
-Roots added by `--discover` carry diagnostic labels for their native directories. See [Supported Trace Formats](../reference/supported-traces.md) for Runtime keys, paths, and coverage.
+For legacy Python Kimi CLI sessions, use `--root ~/.kimi/sessions` or let `--discover` select it when present. The current Kimi Code CLI layout under `~/.kimi-code/sessions` is not supported. Roots added by `--discover` carry diagnostic labels for their native directories. See [Supported Trace Formats](../reference/supported-traces.md) for Runtime keys, paths, and coverage.
 
 `config init` refuses to overwrite an existing file. Before indexing, inspect the resolved database, origins, initial policy, and root paths, then run the read-only root and database-path preflight:
 

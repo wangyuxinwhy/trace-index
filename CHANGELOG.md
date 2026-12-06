@@ -13,6 +13,7 @@ All notable public changes to Trace Index are documented here.
   with installed and verified published support for explicit task requirements.
 - Export the compiled capability inventory through `schema capabilities` and
   verify it against each native release artifact before recommending upgrades.
+- Index legacy Python Kimi CLI wire and context transcripts, including subagent Sessions, streamed shell calls, and correlated tool results. Existing Format 5 databases gain the `kimi` Runtime on a write-mode open.
 
 ### Fixed
 

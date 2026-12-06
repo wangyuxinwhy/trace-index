@@ -309,7 +309,7 @@ impl WorkbuddyProjector {
         let item = ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms,
             semantic_role: semantic::AGENT_COMMENTARY.to_owned(),
             basis: basis::RECORD_KIND.to_owned(),
@@ -345,7 +345,7 @@ impl WorkbuddyProjector {
             session.push(ItemProjection {
                 seq,
                 record_seq: seq,
-                ui_seq: None,
+                secondary_seqs: Vec::new(),
                 ts_ms,
                 semantic_role: semantic::RUNTIME_INTERNAL_CONTEXT.to_owned(),
                 basis: basis::TAG_PREFIX.to_owned(),
@@ -359,7 +359,7 @@ impl WorkbuddyProjector {
         session.push(ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms,
             semantic_role: semantic::HUMAN_REQUEST.to_owned(),
             basis: semantic::compose_basis(basis::WIRE_ROLE_USER, basis::FIRST_IN_LOOP),
@@ -382,7 +382,7 @@ impl WorkbuddyProjector {
             .push(ItemProjection {
                 seq,
                 record_seq: seq,
-                ui_seq: None,
+                secondary_seqs: Vec::new(),
                 ts_ms,
                 semantic_role: semantic::AGENT_REASONING.to_owned(),
                 basis: basis::RECORD_KIND.to_owned(),
@@ -414,7 +414,7 @@ impl WorkbuddyProjector {
             .push(ItemProjection {
                 seq,
                 record_seq: seq,
-                ui_seq: None,
+                secondary_seqs: Vec::new(),
                 ts_ms,
                 semantic_role: semantic::AGENT_TOOL_CALL.to_owned(),
                 basis: basis::RECORD_KIND.to_owned(),
@@ -459,7 +459,7 @@ impl WorkbuddyProjector {
             .push(ItemProjection {
                 seq,
                 record_seq: seq,
-                ui_seq: None,
+                secondary_seqs: Vec::new(),
                 ts_ms,
                 semantic_role: semantic::TOOL_OUTPUT.to_owned(),
                 basis: basis::RECORD_KIND.to_owned(),
@@ -486,7 +486,7 @@ impl WorkbuddyProjector {
         let item = ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms,
             semantic_role: role.to_owned(),
             basis: why.to_owned(),

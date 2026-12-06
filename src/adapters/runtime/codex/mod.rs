@@ -245,7 +245,7 @@ impl LoopBuilder {
             let call_index = self.push_item(ItemProjection {
                 seq: ended.seq,
                 record_seq: ended.seq,
-                ui_seq: None,
+                secondary_seqs: Vec::new(),
                 ts_ms: ended.ts_ms,
                 semantic_role: semantic::AGENT_TOOL_CALL.to_owned(),
                 basis: basis::RECORD_KIND.to_owned(),
@@ -266,7 +266,7 @@ impl LoopBuilder {
             let output_index = self.push_item(ItemProjection {
                 seq: ended.seq,
                 record_seq: ended.seq,
-                ui_seq: None,
+                secondary_seqs: Vec::new(),
                 ts_ms: ended.ts_ms,
                 semantic_role: semantic::TOOL_OUTPUT.to_owned(),
                 basis: basis::RECORD_KIND.to_owned(),
@@ -692,7 +692,7 @@ impl CodexProjector {
         let item = ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms,
             semantic_role: semantic::RUNTIME_SESSION_REFERENCE.to_owned(),
             basis: basis::RECORD_KIND.to_owned(),
@@ -950,7 +950,7 @@ impl CodexProjector {
         turn.push_item(ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms,
             semantic_role: role.to_owned(),
             basis: semantic::compose_basis(structural, why),
@@ -989,7 +989,7 @@ impl CodexProjector {
                 // The model-input record is the primary witness: it is what
                 // actually entered the context. The UI record stays attached.
                 item.record_seq = seq;
-                item.ui_seq = Some(pending.seq);
+                item.secondary_seqs = vec![pending.seq];
                 // Occurrence time follows the primary witness. Keep the UI
                 // time only when the model-input record omitted its own.
                 item.ts_ms = ts_ms.or(item.ts_ms);
@@ -1027,7 +1027,7 @@ impl CodexProjector {
         let index = turn.push_item(ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms,
             semantic_role: role.clone(),
             basis: why.clone(),
@@ -1114,7 +1114,7 @@ impl CodexProjector {
         // Reverse pairing: the model-input twin may already have been projected
         // and provisionally classified as a runtime injection.
         if let Some(index) = take_matching_context(turn, &text) {
-            turn.items[index].ui_seq = Some(seq);
+            turn.items[index].secondary_seqs = vec![seq];
             Self::register_human(turn, index);
             return;
         }
@@ -1122,7 +1122,7 @@ impl CodexProjector {
         let index = turn.push_item(ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms,
             semantic_role: semantic::HUMAN_REQUEST.to_owned(),
             basis: basis::PAIRED_USER_EVENT.to_owned(),
@@ -1159,7 +1159,7 @@ impl CodexProjector {
         let index = turn.push_item(ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms,
             semantic_role: role.to_owned(),
             basis: why.to_owned(),
@@ -1199,7 +1199,7 @@ impl CodexProjector {
         let item = ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms,
             semantic_role: semantic::AGENT_REASONING.to_owned(),
             basis: basis::RECORD_KIND.to_owned(),
@@ -1315,7 +1315,7 @@ impl CodexProjector {
         let item = ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms,
             semantic_role: if is_delegation {
                 semantic::AGENT_DELEGATION
@@ -1403,7 +1403,7 @@ impl CodexProjector {
         let item = ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms,
             semantic_role: semantic::TOOL_OUTPUT.to_owned(),
             basis: basis::RECORD_KIND.to_owned(),
@@ -1534,7 +1534,7 @@ impl CodexProjector {
         let item = ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms,
             semantic_role: semantic::SUBAGENT_ACTIVITY.to_owned(),
             basis: basis::RECORD_KIND.to_owned(),
@@ -1560,7 +1560,7 @@ impl CodexProjector {
         let item = ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms,
             semantic_role: semantic::RUNTIME_COMPACTION.to_owned(),
             basis: basis::RECORD_KIND.to_owned(),
@@ -1592,7 +1592,7 @@ impl CodexProjector {
         let item = ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms,
             semantic_role: semantic::RUNTIME_NOTICE.to_owned(),
             basis: basis::RECORD_KIND.to_owned(),
@@ -1618,9 +1618,16 @@ impl CodexProjector {
 /// primary witness slot. Repeated native completions may refresh the other
 /// slot, but cannot discard the source of those retained fields.
 fn adopt_response_witness(item: &mut ItemProjection, seq: u64) {
-    let native_seq = item.ui_seq.unwrap_or(item.record_seq);
+    let native_seq = item
+        .secondary_seqs
+        .first()
+        .copied()
+        .unwrap_or(item.record_seq);
     item.record_seq = seq;
-    item.ui_seq = (native_seq != seq).then_some(native_seq);
+    item.secondary_seqs = (native_seq != seq)
+        .then_some(native_seq)
+        .into_iter()
+        .collect();
 }
 
 /// Refreshes native command evidence by its id, shared by modern Items and
@@ -1641,7 +1648,7 @@ fn upsert_command_execution(
         items.push(ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms,
             semantic_role: semantic::AGENT_TOOL_CALL.to_owned(),
             basis: basis::RECORD_KIND.to_owned(),
@@ -1663,7 +1670,7 @@ fn upsert_command_execution(
     });
     let call = &mut items[call_index];
     if call.record_seq != seq {
-        call.ui_seq = Some(seq);
+        call.secondary_seqs = vec![seq];
     }
     if let ItemDetail::ToolCall {
         workdir,
@@ -1694,7 +1701,7 @@ fn upsert_command_execution(
     let facts = command_execution_facts(item);
     let output_index = if let Some(index) = positions.1 {
         if items[index].record_seq != seq {
-            items[index].ui_seq = Some(seq);
+            items[index].secondary_seqs = vec![seq];
         }
         let existing_item = &mut items[index];
         if let ItemDetail::ToolOutput {
@@ -1716,7 +1723,7 @@ fn upsert_command_execution(
         items.push(ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms,
             semantic_role: semantic::TOOL_OUTPUT.to_owned(),
             basis: basis::RECORD_KIND.to_owned(),

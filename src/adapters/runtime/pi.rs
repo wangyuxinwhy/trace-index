@@ -496,7 +496,7 @@ impl PiProjector {
             self.session_mut(seq).loop_mut(seq).push(ItemProjection {
                 seq,
                 record_seq: seq,
-                ui_seq: None,
+                secondary_seqs: Vec::new(),
                 ts_ms,
                 semantic_role: semantic::AGENT_REASONING.to_owned(),
                 basis: basis::BLOCK_TYPE.to_owned(),
@@ -520,7 +520,7 @@ impl PiProjector {
             let index = turn.push(ItemProjection {
                 seq,
                 record_seq: seq,
-                ui_seq: None,
+                secondary_seqs: Vec::new(),
                 ts_ms,
                 semantic_role,
                 basis: why.to_owned(),
@@ -544,7 +544,7 @@ impl PiProjector {
             human_index = Some(self.session_mut(seq).loop_mut(seq).push(ItemProjection {
                 seq,
                 record_seq: seq,
-                ui_seq: None,
+                secondary_seqs: Vec::new(),
                 ts_ms,
                 semantic_role: semantic::HUMAN_REQUEST.to_owned(),
                 basis: basis::WIRE_ROLE_USER.to_owned(),
@@ -576,7 +576,7 @@ impl PiProjector {
             self.session_mut(seq).loop_mut(seq).push(ItemProjection {
                 seq,
                 record_seq: seq,
-                ui_seq: None,
+                secondary_seqs: Vec::new(),
                 ts_ms,
                 semantic_role: semantic::AGENT_TOOL_CALL.to_owned(),
                 basis: basis::RECORD_KIND.to_owned(),
@@ -649,7 +649,7 @@ impl PiProjector {
             let item = ItemProjection {
                 seq,
                 record_seq: seq,
-                ui_seq: None,
+                secondary_seqs: Vec::new(),
                 ts_ms,
                 semantic_role: role.to_owned(),
                 basis: basis::WIRE_ROLE_SYSTEM.to_owned(),
@@ -670,7 +670,7 @@ impl PiProjector {
         let item = ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms,
             semantic_role: semantic::TOOL_OUTPUT.to_owned(),
             basis: basis::RECORD_KIND.to_owned(),
@@ -704,7 +704,7 @@ impl PiProjector {
         let item = ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms,
             semantic_role: semantic::RUNTIME_COMPACTION.to_owned(),
             basis: basis::RECORD_KIND.to_owned(),
@@ -736,7 +736,7 @@ impl PiProjector {
         let item = ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms,
             semantic_role: semantic::RUNTIME_STATE.to_owned(),
             basis: basis::RECORD_KIND.to_owned(),
@@ -765,7 +765,7 @@ impl PiProjector {
         let item = ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms,
             semantic_role: semantic_role.to_owned(),
             basis: why.to_owned(),

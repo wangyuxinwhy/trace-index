@@ -10,6 +10,7 @@ use super::runtime::antigravity::{self, AntigravityProjector};
 use super::runtime::claude::ClaudeProjector;
 use super::runtime::codex::CodexProjector;
 use super::runtime::dsh::{self, DshProjector};
+use super::runtime::kimi::{self, KimiProjector};
 use super::runtime::pi::PiProjector;
 use super::runtime::traex::{self, TraexProjector};
 use super::runtime::workbuddy::{self, WorkbuddyProjector};
@@ -23,12 +24,13 @@ pub(crate) enum AdapterKind {
     Dsh,
     Traex,
     Workbuddy,
+    Kimi,
 }
 
 impl AdapterKind {
     /// Bump when detection rules change so persisted Sources are re-detected
     /// before the size/mtime fast path can reuse their Runtime classification.
-    pub(crate) const DETECTION_REVISION: u32 = 1;
+    pub(crate) const DETECTION_REVISION: u32 = 2;
 
     /// Per-Runtime projection revision. Bump for one Runtime when its domain
     /// projection semantics expand so existing Sources of that Runtime
@@ -37,7 +39,13 @@ impl AdapterKind {
     pub(crate) const fn projection_revision(self) -> u32 {
         match self {
             Self::Antigravity => 2,
-            Self::Codex | Self::Pi | Self::Claude | Self::Dsh | Self::Traex | Self::Workbuddy => 1,
+            Self::Codex
+            | Self::Pi
+            | Self::Claude
+            | Self::Dsh
+            | Self::Traex
+            | Self::Workbuddy
+            | Self::Kimi => 1,
         }
     }
 
@@ -58,6 +66,7 @@ impl AdapterKind {
         "dsh",
         "traex",
         "workbuddy",
+        "kimi",
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -69,6 +78,7 @@ impl AdapterKind {
             Self::Dsh => "dsh",
             Self::Traex => "traex",
             Self::Workbuddy => "workbuddy",
+            Self::Kimi => "kimi",
         }
     }
 }
@@ -83,6 +93,12 @@ pub(crate) fn detect_at(bytes: &[u8], path: Option<&Path>) -> Result<AdapterKind
         anyhow::anyhow!("cannot detect trace adapter from malformed JSON: {error}")
     })?;
     let record_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+    if let Some(locator) = path.and_then(kimi::transcript) {
+        if locator.recognizes(&value) {
+            return Ok(AdapterKind::Kimi);
+        }
+        bail!("unsupported Kimi transcript opening record");
+    }
     if path.and_then(antigravity::transcript).is_some() {
         if antigravity::is_step(&value) {
             return Ok(AdapterKind::Antigravity);
@@ -149,6 +165,7 @@ pub(crate) fn record_facts(adapter: AdapterKind, value: &Value) -> RecordFacts {
         AdapterKind::Antigravity => antigravity::record_facts(value),
         AdapterKind::Traex => traex::record_facts(value),
         AdapterKind::Workbuddy => workbuddy::record_facts(value),
+        AdapterKind::Kimi => kimi::record_facts(value),
     }
 }
 
@@ -168,6 +185,7 @@ pub(crate) enum Projector {
     Antigravity(Box<AntigravityProjector>),
     Traex(Box<TraexProjector>),
     Workbuddy(Box<WorkbuddyProjector>),
+    Kimi(Box<KimiProjector>),
 }
 
 impl Projector {
@@ -183,6 +201,10 @@ impl Projector {
                 };
                 Self::Antigravity(Box::new(AntigravityProjector::new(id, max_text_bytes)))
             }
+            AdapterKind::Kimi => Self::Kimi(Box::new(KimiProjector::new(
+                kimi::transcript(path).ok_or_else(|| anyhow::anyhow!("invalid Kimi locator"))?,
+                max_text_bytes,
+            ))),
             AdapterKind::Traex => Self::Traex(Box::new(TraexProjector::new(max_text_bytes))),
             AdapterKind::Workbuddy => {
                 Self::Workbuddy(Box::new(WorkbuddyProjector::new(max_text_bytes)))
@@ -199,6 +221,7 @@ impl Projector {
             Self::Antigravity(projector) => projector.push(seq, value),
             Self::Traex(projector) => projector.push(seq, value),
             Self::Workbuddy(projector) => projector.push(seq, value),
+            Self::Kimi(projector) => projector.push(seq, value),
         }
     }
 
@@ -210,7 +233,9 @@ impl Projector {
             Self::Codex(projector) => projector.can_skip_prefix_record(bytes),
             Self::Antigravity(projector) => projector.can_skip_prefix_record(bytes),
             Self::Traex(projector) => projector.can_skip_prefix_record(bytes),
-            Self::Pi(_) | Self::Claude(_) | Self::Dsh(_) | Self::Workbuddy(_) => false,
+            Self::Pi(_) | Self::Claude(_) | Self::Dsh(_) | Self::Workbuddy(_) | Self::Kimi(_) => {
+                false
+            }
         }
     }
 
@@ -222,7 +247,7 @@ impl Projector {
             Self::Pi(projector) => projector.drain_completed(),
             Self::Dsh(projector) => projector.drain_completed(),
             Self::Claude(projector) => projector.drain_completed(),
-            Self::Antigravity(_) => Vec::new(),
+            Self::Antigravity(_) | Self::Kimi(_) => Vec::new(),
             Self::Traex(projector) => projector.drain_completed(),
             Self::Workbuddy(projector) => projector.drain_completed(),
         }
@@ -237,6 +262,7 @@ impl Projector {
             Self::Antigravity(projector) => vec![projector.finish()],
             Self::Traex(projector) => projector.finish(),
             Self::Workbuddy(projector) => projector.finish(),
+            Self::Kimi(projector) => vec![projector.finish()],
         }
     }
 }

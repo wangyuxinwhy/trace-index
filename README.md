@@ -1,13 +1,13 @@
 # Trace Index
 
-Trace Index is a local, bounded-memory query plane for Agent trace files. It indexes Codex, Pi, Claude Code, Antigravity CLI, DeepSeek Harness (DSH), TraeX, and WorkBuddy JSONL traces into a source-traceable, read-only SQL surface while preserving the path back to the original Records.
+Trace Index is a local, bounded-memory query plane for Agent trace files. It indexes Codex, Pi, Claude Code, Antigravity CLI, DeepSeek Harness (DSH), TraeX, WorkBuddy, and legacy Kimi CLI JSONL traces into a source-traceable, read-only SQL surface while preserving the path back to the original Records.
 
 [Documentation](https://wangyuxinwhy.github.io/trace-index/) · [Start here](https://wangyuxinwhy.github.io/trace-index/start-here) · [Install](https://wangyuxinwhy.github.io/trace-index/how-to/install)
 
 ## Design highlights
 
 - **Source-traceable, read-only SQL plane**: Every projected `Item` cites its physical `record_ids` with byte ranges and BLAKE3 fingerprints (`record verify`), so any finding can be audited back to raw JSONL or `.zstd` source bytes. Read commands never mutate or implicitly synchronize the index.
-- **Bounded-memory incremental indexing across 7 Runtimes**: Streams multi-gigabyte traces from `codex`, `pi`, `claude`, `antigravity`, `dsh`, `traex`, and `workbuddy` under explicit record/text byte limits, lock-free incremental sync, and opt-in OS-native `index watch` (`LaunchAgent` / `systemd --user`).
+- **Incremental indexing across 8 Runtimes**: Streams JSONL Records from `codex`, `pi`, `claude`, `antigravity`, `dsh`, `traex`, `workbuddy`, and `kimi` under explicit record/text byte limits, lock-free incremental sync, and opt-in OS-native `index watch` (`LaunchAgent` / `systemd --user`).
 - **Cross-runtime semantics without fabricating facts**: Projects heterogeneous trace formats into 17 canonical `semantic.role` values with explicit `structural` vs `heuristic` evidence strength, demand-loaded `blobs` (join text only when reading text), normalized token `usage`, and Tree-sitter parsed shell invocations (`shell-calls`).
 - **9 zero-interpolation built-in SQL templates**: Ready-to-use workflows (`recent-sessions`, `search-sessions`, `search-items`, `search-tool-outputs`, `session-loops`, `session-transcript`, `item-context`, `read-items`, `shell-calls`) backed by native SQLite parameter binding, human-readable UTC timestamps, bounded previews, and regression-tested query plans.
 - **Binary-first AgentAX & self-healing CLI**: `trace-index --help` serves as a single, version-matched bootstrap screen (conceptual model, built-in templates, exact public table columns, 17 roles, and investigation defaults) paired with a ~1.7 KB thin `SKILL.md` entry point, `--format tsv`, piped stdin / `--sql`, inline schema-aware SQL error hints, bundled docs, and SHA-256 verified `trace-index update`.

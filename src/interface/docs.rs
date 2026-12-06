@@ -163,7 +163,7 @@ const TOPICS: &[Topic] = &[
         "reference/supported-traces",
         "reference",
         "Supported Trace Formats",
-        "Recognized Codex, Pi, Claude Code, Antigravity CLI, DeepSeek Harness (DSH), TraeX, and WorkBuddy JSONL Sources and edge-case behavior.",
+        "Recognized Codex, Pi, Claude Code, Antigravity CLI, DeepSeek Harness (DSH), TraeX, WorkBuddy, and legacy Kimi CLI JSONL Sources and edge-case behavior.",
         include_str!("../../docs/reference/supported-traces.md"),
     ),
     topic(

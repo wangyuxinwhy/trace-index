@@ -159,7 +159,7 @@ impl DshProjector {
         ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms: record_facts(value).ts_ms,
             semantic_role: role.to_owned(),
             basis: why.to_owned(),
@@ -489,7 +489,7 @@ impl DshProjector {
             let replacement_text = content_text(&data["content"]);
             let max_bytes = self.max_text_bytes;
             if let Some(existing) = self.item_mut(pending.location) {
-                existing.ui_seq = Some(seq);
+                existing.secondary_seqs = vec![seq];
                 if existing.preview.is_none()
                     && let Some(text) = replacement_text.as_deref()
                 {

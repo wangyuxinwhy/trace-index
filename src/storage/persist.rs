@@ -468,8 +468,20 @@ impl<'a, 'connection> ItemWriter<'a, 'connection> {
 
     fn is_trusted_prefix_item(&self, item: &ItemProjection) -> bool {
         self.trusted_prefix_limit.is_some_and(|limit| {
-            item.record_seq < limit && item.ui_seq.is_none_or(|seq| seq < limit)
+            item.record_seq < limit && item.secondary_seqs.iter().all(|&seq| seq < limit)
         })
+    }
+
+    fn same_witnesses(&self, item: &ItemProjection, stored: &[i64]) -> Result<bool> {
+        let mut witness_count = 0;
+        for id in item_record_ids(item, self.record_ids) {
+            witness_count += 1;
+            if stored.binary_search(&id?).is_err() {
+                return Ok(false);
+            }
+        }
+
+        Ok(stored.len() == witness_count)
     }
 
     fn ensure_shell_parsed(&mut self, item: &mut ItemProjection) {
@@ -492,11 +504,9 @@ impl<'a, 'connection> ItemWriter<'a, 'connection> {
         if existing.loop_position != loop_position || existing.occurred_at != item.ts_ms {
             return Ok(false);
         }
-        let (primary_record_id, secondary_record_id) = item_record_ids(item, self.record_ids)?;
-        if !record_witnesses_match(&existing.record_ids, primary_record_id, secondary_record_id) {
+        if !self.same_witnesses(item, &existing.record_ids)? {
             return Ok(false);
         }
-
         let trusted_prefix = self.is_trusted_prefix_item(item);
         // Fast path for cryptographically verified prefix Items with no Session
         // link: every Record witness is bit-identical to when the row was
@@ -707,7 +717,6 @@ impl<'a, 'connection> ItemWriter<'a, 'connection> {
         if item.semantic_role == semantic::RUNTIME_LIFECYCLE {
             return Ok(false);
         }
-        let (primary_record_id, secondary_record_id) = item_record_ids(item, self.record_ids)?;
         let role = normalized_role(&item.semantic_role, &item.detail)?;
         let target_session_id =
             if let Some(target_native_id) = item.linked_session_native_id.as_deref() {
@@ -782,10 +791,8 @@ impl<'a, 'connection> ItemWriter<'a, 'connection> {
                 .transaction
                 .prepare_cached("INSERT INTO item_records(item_id, record_id) VALUES (?1, ?2)")
                 .context("failed to prepare Item Record evidence insert")?;
-            insert_evidence
-                .execute(params![item_id, primary_record_id])
-                .context("failed to store Item Record evidence")?;
-            if let Some(record_id) = secondary_record_id {
+            for record_id in item_record_ids(item, self.record_ids) {
+                let record_id = record_id?;
                 insert_evidence
                     .execute(params![item_id, record_id])
                     .context("failed to store Item Record evidence")?;
@@ -902,13 +909,6 @@ impl<'a, 'connection> ItemWriter<'a, 'connection> {
         Ok(WriteCounts {
             items: self.item_total,
         })
-    }
-}
-
-fn record_witnesses_match(existing: &[i64], primary: i64, secondary: Option<i64>) -> bool {
-    match secondary {
-        None => existing == [primary],
-        Some(secondary) => existing == [primary, secondary] || existing == [secondary, primary],
     }
 }
 
@@ -1067,19 +1067,17 @@ pub(super) fn record_id(record_ids: &HashMap<u64, i64>, seq: u64, fact: &str) ->
         .with_context(|| format!("{fact} Record {seq} was not persisted"))
 }
 
-fn item_record_ids(
-    item: &ItemProjection,
-    record_ids: &HashMap<u64, i64>,
-) -> Result<(i64, Option<i64>)> {
-    let primary = record_id(record_ids, item.record_seq, "Item")?;
-    let secondary = match item.ui_seq {
-        Some(seq) => {
-            let id = record_id(record_ids, seq, "Item secondary witness")?;
-            (id != primary).then_some(id)
-        }
-        None => None,
-    };
-    Ok((primary, secondary))
+fn item_record_ids<'a>(
+    item: &'a ItemProjection,
+    record_ids: &'a HashMap<u64, i64>,
+) -> impl Iterator<Item = Result<i64>> + 'a {
+    std::iter::once(&item.record_seq)
+        .chain(
+            item.secondary_seqs
+                .iter()
+                .filter(|&&s| s != item.record_seq),
+        )
+        .map(|&seq| record_id(record_ids, seq, "Item"))
 }
 
 fn loop_end(
@@ -1144,7 +1142,7 @@ mod tests {
         crate::adapters::projection::ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms: Some(1_000 + i64::try_from(seq).expect("seq")),
             semantic_role: crate::adapters::semantic::AGENT_TOOL_CALL.to_owned(),
             basis: crate::adapters::semantic::basis::RECORD_KIND.to_owned(),
@@ -1167,7 +1165,7 @@ mod tests {
         crate::adapters::projection::ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms: Some(1_000 + i64::try_from(seq).expect("seq")),
             semantic_role: crate::adapters::semantic::TOOL_OUTPUT.to_owned(),
             basis: crate::adapters::semantic::basis::RECORD_KIND.to_owned(),
