@@ -22,9 +22,10 @@ use super::persist::{
     normalize_loop_positions, normalize_parent_locator, record_id, store_parent_candidate,
     write_session,
 };
-use crate::adapters::projection::{ItemProjection, SessionProjection};
-use crate::adapters::runtime::antigravity::AntigravityTailDelta;
+use crate::adapters::projection::{self, ItemProjection, SessionProjection};
+use crate::adapters::runtime::antigravity::{AntigravityTailDelta, LeadingUsage};
 use crate::adapters::semantic;
+use crate::domain::Usage;
 use crate::indexing::telemetry::{IndexTelemetry, PersistTable};
 use crate::shell::syntax::ShellParser;
 
@@ -204,12 +205,68 @@ pub(crate) fn sync_session(
     Ok(counts)
 }
 
+/// Returns `true` when the O(tail) Antigravity append path can commit `delta`
+/// bit-identically without replaying the prefix.
+///
+/// A stored `NULL` usage on the existing tail Loop is ambiguous between "no
+/// model step has landed in this Loop yet" and "an earlier model step lacked
+/// complete accounting". When the tail carries `LeadingUsage::Add(_)`, fall
+/// back to the full prefix replay before mutating `trace_records` or telemetry.
+pub(crate) fn can_append_antigravity_tail(
+    transaction: &Transaction<'_>,
+    source_id: i64,
+    expected_session_uuid: &str,
+    delta: &AntigravityTailDelta,
+) -> Result<bool> {
+    let Some(_) = load_existing_session_source(transaction, source_id)?
+        .filter(|row| row.runtime == "antigravity" && row.native_id == expected_session_uuid)
+    else {
+        return Ok(false);
+    };
+    if matches!(delta.leading_usage, LeadingUsage::Add(_))
+        && load_existing_tail_loop(transaction, source_id)?.is_some_and(|tail| tail.usage.is_none())
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+enum TailUsageUpdate {
+    Keep,
+    Update(Option<String>),
+    Fallback,
+}
+
+fn plan_tail_loop_usage(
+    tail_loop: Option<&ExistingTailLoop>,
+    leading_usage: LeadingUsage,
+) -> Result<TailUsageUpdate> {
+    match (tail_loop, leading_usage) {
+        (Some(tail), LeadingUsage::Add(added)) => {
+            let Some(existing_json) = tail.usage.as_deref() else {
+                return Ok(TailUsageUpdate::Fallback);
+            };
+            let existing: Usage = serde_json::from_str(existing_json)
+                .context("failed to decode stored Antigravity Loop usage")?;
+            let merged = projection::add_usage(Some(existing), added);
+            Ok(TailUsageUpdate::Update(Some(serde_json::to_string(
+                &merged,
+            )?)))
+        }
+        (Some(tail), LeadingUsage::Incomplete) if tail.usage.is_some() => {
+            Ok(TailUsageUpdate::Update(None))
+        }
+        _ => Ok(TailUsageUpdate::Keep),
+    }
+}
+
 /// Commits an O(tail) Antigravity append delta without loading historical
 /// Loops, Items, or Record ids for the verified prefix.
 ///
 /// Returns `Ok(None)` when the stored Session linkage does not match
-/// `("antigravity", expected_session_uuid)`, allowing the caller to fall back
-/// cleanly to the full transactional path.
+/// `("antigravity", expected_session_uuid)` or when resolving `leading_usage`
+/// against a stored `NULL` Loop usage requires a prefix replay, allowing the
+/// caller to fall back cleanly to the full transactional path.
 #[allow(
     clippy::too_many_arguments,
     reason = "tail commit threads the transaction, delta, new record map, caches, and telemetry"
@@ -232,6 +289,11 @@ pub(crate) fn append_antigravity_tail(
     };
     let session_id = existing_session.session_id;
     let tail_loop = load_existing_tail_loop(transaction, source_id)?;
+    let updated_usage = match plan_tail_loop_usage(tail_loop.as_ref(), delta.leading_usage)? {
+        TailUsageUpdate::Fallback => return Ok(None),
+        TailUsageUpdate::Keep => None,
+        TailUsageUpdate::Update(usage) => Some(usage),
+    };
 
     let mut writer = ItemWriter::new(
         transaction,
@@ -244,29 +306,38 @@ pub(crate) fn append_antigravity_tail(
     )
     .with_incremental_context(shell_parser, max_text_bytes, None);
 
-    let next_ordinal = if let Some((tail_loop_id, tail_ordinal, existing_model)) = tail_loop {
-        if let Some(model) = delta.leading_loop_model.as_ref() {
-            let model_json = serde_json::to_string(model)?;
-            if existing_model.as_deref() != Some(model_json.as_str()) {
-                update_loop_model(
-                    writer.transaction,
-                    tail_loop_id,
-                    &model_json,
-                    writer.telemetry,
-                )?;
-            }
+    let next_ordinal = if let Some(tail) = tail_loop {
+        let next_model = delta
+            .leading_loop_model
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?
+            .filter(|model_json| tail.model.as_deref() != Some(model_json.as_str()));
+        if next_model.is_some() || updated_usage.is_some() {
+            let model_value = next_model.as_deref().or(tail.model.as_deref());
+            let usage_value = match &updated_usage {
+                Some(usage) => usage.as_deref(),
+                None => tail.usage.as_deref(),
+            };
+            update_loop_model_and_usage(
+                writer.transaction,
+                tail.id,
+                model_value,
+                usage_value,
+                writer.telemetry,
+            )?;
         }
         if !delta.leading_items.is_empty() {
-            let mut next_position = next_item_loop_position(writer.transaction, tail_loop_id)?;
+            let mut next_position = next_item_loop_position(writer.transaction, tail.id)?;
             for item in &mut delta.leading_items {
-                if writer.write_mut(item, Some(tail_loop_id), Some(next_position))? {
+                if writer.write_mut(item, Some(tail.id), Some(next_position))? {
                     next_position = next_position
                         .checked_add(1)
                         .context("Loop position exceeds SQLite INTEGER")?;
                 }
             }
         }
-        tail_ordinal
+        tail.ordinal
             .checked_add(1)
             .context("Loop ordinal exceeds SQLite INTEGER")?
     } else {
@@ -316,13 +387,20 @@ pub(crate) fn append_antigravity_tail(
     }))
 }
 
+struct ExistingTailLoop {
+    id: i64,
+    ordinal: i64,
+    model: Option<String>,
+    usage: Option<String>,
+}
+
 fn load_existing_tail_loop(
     transaction: &Transaction<'_>,
     source_id: i64,
-) -> Result<Option<(i64, i64, Option<String>)>> {
+) -> Result<Option<ExistingTailLoop>> {
     transaction
         .prepare_cached(
-            "SELECT id, ordinal, model
+            "SELECT id, ordinal, model, usage
                FROM domain_loops
               WHERE source_id = ?1
               ORDER BY ordinal DESC
@@ -330,7 +408,12 @@ fn load_existing_tail_loop(
         )
         .context("failed to prepare tail Loop lookup")?
         .query_row([source_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            Ok(ExistingTailLoop {
+                id: row.get(0)?,
+                ordinal: row.get(1)?,
+                model: row.get(2)?,
+                usage: row.get(3)?,
+            })
         })
         .optional()
         .context("failed to load tail Loop")
@@ -348,18 +431,19 @@ fn next_item_loop_position(transaction: &Transaction<'_>, loop_id: i64) -> Resul
         .context("failed to read next Loop Item position")
 }
 
-fn update_loop_model(
+fn update_loop_model_and_usage(
     transaction: &Transaction<'_>,
     loop_id: i64,
-    model_json: &str,
+    model_json: Option<&str>,
+    usage_json: Option<&str>,
     telemetry: &mut IndexTelemetry,
 ) -> Result<()> {
     let started = Instant::now();
     transaction
-        .prepare_cached("UPDATE domain_loops SET model = ?2 WHERE id = ?1")
-        .context("failed to prepare Loop model update")?
-        .execute(params![loop_id, model_json])
-        .context("failed to update Loop model")?;
+        .prepare_cached("UPDATE domain_loops SET model = ?2, usage = ?3 WHERE id = ?1")
+        .context("failed to prepare Loop model and usage update")?
+        .execute(params![loop_id, model_json, usage_json])
+        .context("failed to update Loop model and usage")?;
     telemetry.record_persist(PersistTable::Loops, started.elapsed());
     telemetry.count_loop();
     Ok(())
