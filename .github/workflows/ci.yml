@@ -15,12 +15,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      - name: Validate release capability declarations
+        run: |
+          python3 scripts/release-changes.py
+          python3 -B scripts/test-release-changes.py
       - name: Install declared Rust toolchain
         run: rustup show active-toolchain
       - name: Check formatting
         run: cargo fmt --check
       - name: Run tests
         run: cargo test --all-targets --locked
+      - name: Check release declarations against the compiled CLI
+        run: python3 scripts/release-changes.py --check-binary target/debug/trace-index
       - name: Check minimum supported Rust version
         run: |
           rustup toolchain install 1.95.0 --profile minimal

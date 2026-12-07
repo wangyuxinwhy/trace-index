@@ -34,8 +34,9 @@ The first `trace-index --help` screen establishes the complete prerequisite mode
 | `index watch status` | Inspect live watcher and user OS service status without mutating anything |
 | `index watch install` | Install and start an opt-in user OS service (launchd / systemd --user) for this database |
 | `index watch uninstall` | Stop and remove the user OS service installed for this database |
-| `schema` | Describe the stable public SQL query contract |
+| `schema` | Describe the public SQL query contract and compiled capabilities |
 | `schema list` | List public SQL relations and their descriptions |
+| `schema capabilities` | List compiled query templates, Runtimes, and features without opening an index |
 | `schema get` | Get one or more public SQL relations' schemas |
 | `query` | Execute one bounded read-only SQL statement against public relations |
 | `query run` | Run one bounded read-only SQL statement |
@@ -55,6 +56,25 @@ The first `trace-index --help` screen establishes the complete prerequisite mode
 
 Use `trace-index --help`, `trace-index <noun> --help`, and `trace-index <noun> <verb> --help` for version-matched concepts and command details.
 
-`docs`, `config`, `schema`, `query template list`, `query template show`, `index watch status`, `session metadata`, and `update` can operate without opening the index. `index sync` and `index watch run` write the trace index; `index watch install/uninstall` manage an opt-in user-level OS service; `session metadata set/delete` write the independent caller-owned metadata store; `update` replaces the current executable unless `--check` is passed. Queries (including `query template run`) open the selected index and metadata store read-only. See [Session Metadata](../how-to/session-metadata.md) for whole-document replacement and version checks.
+`docs`, `config`, `schema`, `query template list`, `query template show`, `index watch status`, `session metadata`, and `update` can operate without opening the index. `index sync` and `index watch run` write the trace index; `index watch install/uninstall` manage an opt-in user-level OS service; `session metadata set/delete` write the independent caller-owned metadata store. Queries (including `query template run`) open the selected index and metadata store read-only. See [Session Metadata](../how-to/session-metadata.md) for whole-document replacement and version checks.
+
+`update` in upgrade mode can replace the current executable. `update --check`
+only inspects release information and may write a local cache. Add `--cached`
+for task- and Runtime-relevant capability matches. `update --claim VERSION`
+reserves display of a notice across Agents using the same executable, release
+source, and update cache. `update --acknowledge VERSION --claim-token TOKEN`
+records delivery in that cache. See `trace-index update --help`
+for the exact arguments and defaults.
+
+`schema capabilities` lists the binary's built-in templates, Runtimes, and
+feature IDs offline. Use `query template list` to discover configured templates.
+Use exact IDs in update checks. Published IDs appear in the capabilities section
+of `<release base URL>/latest/download/manifest.json`, and Runtime keys appear
+in [Supported Traces](supported-traces.md).
+
+For a requested capability or Runtime, `data.requested_support` reports
+`installed`, `latest_release`, and the earliest version backed by published
+evidence when available (`first_verified_release`). A null `latest_release`
+means support is unknown. Use `data.recommended_version` for version advice.
 
 The CLI does not replace SQL with opaque ad-hoc subcommands: named SQL templates under `query template` remain transparent SQL statements inspectable via `show` and `--render`. Any new command must establish a safety or side-effect boundary, expose a capability SQL cannot reliably express, or be justified by repeated experiments.

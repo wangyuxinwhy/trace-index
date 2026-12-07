@@ -210,9 +210,34 @@ fn run_update_command(
     database: Option<&std::path::Path>,
     metadata_db: Option<&std::path::Path>,
 ) -> Result<()> {
-    let watch_status = config::load_selected(config_file, database, metadata_db)
-        .ok()
-        .map(|loaded| inspect_watch_status(&loaded.effective.database.path));
+    if let Some(version) = args.claim.as_deref() {
+        return print_envelope(&update::agent::claim(
+            version,
+            args.base_url.as_deref(),
+            args.allow_http,
+        )?);
+    }
+    if let (Some(version), Some(token)) = (args.acknowledge.as_deref(), args.claim_token.as_deref())
+    {
+        return print_envelope(&update::agent::acknowledge(
+            version,
+            token,
+            args.base_url.as_deref(),
+            args.allow_http,
+        )?);
+    }
+    let loaded = config::load_selected(config_file, database, metadata_db).ok();
+    if args.cached {
+        return print_envelope(&update::agent::check(&update::agent::AgentUpdateOptions {
+            base_url: args.base_url.as_deref(),
+            allow_http: args.allow_http,
+            refresh: args.refresh,
+            capability: args.capability.as_deref(),
+            runtime: args.runtime.as_deref(),
+            config_enabled: loaded.is_some_and(|config| config.effective.update_check.value),
+        })?);
+    }
+    let watch_status = loaded.map(|loaded| inspect_watch_status(&loaded.effective.database.path));
     let report = update::run_update(
         &UpdateOptions {
             check: args.check,
@@ -482,6 +507,7 @@ fn resolve_indexing_policy(
 
 fn run_schema(store: &Store, command: SchemaCommand) -> Result<()> {
     let (objects, include_descriptions) = match command {
+        SchemaCommand::Capabilities => return run_declared_schema(SchemaCommand::Capabilities),
         SchemaCommand::List => (Vec::new(), true),
         SchemaCommand::Get { objects, compact } => (objects, !compact),
     };
@@ -730,6 +756,9 @@ fn run_session(command: super::SessionCommand, loaded: &LoadedConfig) -> Result<
 
 fn run_declared_schema(command: SchemaCommand) -> Result<()> {
     match command {
+        SchemaCommand::Capabilities => {
+            print_envelope(&crate::interface::capabilities::CapabilityReport::installed())
+        }
         SchemaCommand::List => {
             print_envelope(&crate::interface::query::describe_schema(&[], true)?)
         }

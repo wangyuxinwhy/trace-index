@@ -35,6 +35,14 @@ trace-index-vVERSION-aarch64-apple-darwin.tar.gz
 
 Every archive has a sibling `.sha256`. The draft also contains `install.sh`, `latest`, and `manifest.json`.
 
+The release workflow exports `schema capabilities` from each native binary.
+Release assembly requires all target inventories to agree and validates the
+tagged `release/changes.json` against that inventory. The manifest includes
+both the compiled capabilities and the notice declarations. The earliest
+verified version of each compiled capability carries forward from the
+preceding published stable manifest, including capabilities without notices.
+On a draft, inspect `capabilities` and `changes` alongside the install targets.
+
 ## Publish
 
 Inspect and install the draft assets before the irreversible crate publication:
@@ -53,3 +61,12 @@ curl --proto '=https' --tlsv1.2 -fsSL \
 ```
 
 Verify the GitHub Pages HTML, `llms.txt`, `llms-full.txt`, and at least one per-page Markdown URL. Never delete the previous distribution surface until all public verification succeeds.
+
+Using an earlier binary and Skill that support cached notices, start a new Agent
+session and make a normal Trace Index query. Verify that a broad update is shown
+once and can be acknowledged, a Runtime update stays quiet on a machine without
+matching traces, and an explicitly required Runtime or capability reports its
+earliest verified release when published evidence is available. On the first
+release of this entry point, run the same
+check with a staged newer manifest. Existing installations enable it by updating
+the executable and their copy of the Skill.

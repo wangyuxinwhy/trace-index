@@ -18,6 +18,8 @@ installer resolves latest/download/latest and download/vVERSION/<asset>.
 
 Options:
   --base-url URL          Embed the stable HTTPS distribution root in install.sh
+  --release-tag TAG      Read capability declarations from this tag
+  --published-repo REPO  Inherit capability versions from published GitHub releases
   --require-target TARGET Fail unless the target is present; may be repeated
 EOF
 }
@@ -44,6 +46,8 @@ sha256_file() {
 DIST_ROOT=""
 VERSION=""
 BASE_URL=""
+RELEASE_TAG=""
+PUBLISHED_REPO=""
 REQUIRED_TARGETS=()
 
 while [ "$#" -gt 0 ]; do
@@ -61,6 +65,16 @@ while [ "$#" -gt 0 ]; do
         --base-url)
             [ "$#" -ge 2 ] || fail "--base-url requires a value"
             BASE_URL="${2%/}"
+            shift 2
+            ;;
+        --release-tag)
+            [ "$#" -ge 2 ] || fail "--release-tag requires a value"
+            RELEASE_TAG="$2"
+            shift 2
+            ;;
+        --published-repo)
+            [ "$#" -ge 2 ] || fail "--published-repo requires a value"
+            PUBLISHED_REPO="$2"
             shift 2
             ;;
         --require-target)
@@ -154,6 +168,14 @@ MANIFEST_TMP="$VERSION_DIR/.manifest.json.$$"
     printf '  ]\n'
     printf '}\n'
 } > "$MANIFEST_TMP"
+CHANGE_ARGS=(--manifest "$MANIFEST_TMP")
+if [ -n "$RELEASE_TAG" ]; then
+    CHANGE_ARGS+=(--tag "$RELEASE_TAG")
+fi
+if [ -n "$PUBLISHED_REPO" ]; then
+    CHANGE_ARGS+=(--published-repo "$PUBLISHED_REPO")
+fi
+python3 "$REPO_ROOT/scripts/release-changes.py" "${CHANGE_ARGS[@]}"
 mv -f "$MANIFEST_TMP" "$VERSION_DIR/manifest.json"
 cp "$VERSION_DIR/manifest.json" "$DIST_ROOT/manifest.json"
 

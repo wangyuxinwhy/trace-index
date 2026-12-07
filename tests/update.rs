@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -498,4 +498,408 @@ fn update_verifies_sha256_and_atomically_replaces_isolated_binary_copy() {
         String::from_utf8_lossy(&ver_out.stdout).trim(),
         "trace-index 9.9.9"
     );
+}
+
+fn agent_manifest(version: &str, changes: &[Value]) -> HashMap<String, Vec<u8>> {
+    let mut runtimes = Vec::new();
+    let mut features = Vec::new();
+    for change in changes {
+        let id = change["capability_id"].as_str().unwrap();
+        let runtime = change["runtime"].as_str();
+        if let Some(runtime) = runtime {
+            runtimes.push(runtime);
+        }
+        if Some(id) != runtime {
+            features.push(id);
+        }
+    }
+    agent_manifest_with_inventory(
+        version,
+        changes,
+        &json!({"templates": [], "runtimes": runtimes, "features": features}),
+        &json!({}),
+    )
+}
+
+fn agent_manifest_with_inventory(
+    version: &str,
+    changes: &[Value],
+    capabilities: &Value,
+    versions: &Value,
+) -> HashMap<String, Vec<u8>> {
+    HashMap::from([(
+        "/releases/latest/download/manifest.json".to_owned(),
+        serde_json::to_vec(&json!({
+            "schema_version": 1, "version": version,
+            "artifacts": [{"target": current_target()}], "changes": changes,
+            "capabilities": capabilities, "capability_versions": versions
+        }))
+        .expect("serialize manifest"),
+    )])
+}
+
+fn agent_update_command(root: &Path, config: &Path, server: &MockReleaseServer) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_trace-index"));
+    command
+        .env_remove("CI")
+        .env_remove("TRACE_INDEX_NO_UPDATE_CHECK")
+        .env("HOME", root)
+        .env("TRACE_INDEX_UPDATE_CACHE", root.join("version-cache.json"))
+        .args(["--config", config.to_str().expect("config path"), "update"])
+        .args(["--allow-http", "--base-url", &server.base_url]);
+    command
+}
+
+fn read_update_output(command: &mut Command) -> Value {
+    parse_update_output(&command.output().expect("run agent update"))
+}
+
+fn parse_update_output(out: &Output) -> Value {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stderr.is_empty());
+    serde_json::from_slice::<Value>(&out.stdout).expect("agent update JSON")["data"].clone()
+}
+
+#[test]
+fn cached_agent_entry_point_matches_and_acknowledges_general_updates() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path();
+    let (db, config, _) = seed_tiny_index(root);
+    let server = MockReleaseServer::start(agent_manifest(
+        "9.9.9",
+        &[
+            json!({
+                "capability_id": "history-tools", "introduced_in": "9.1.0", "audience": "all",
+                "summary": "Search past tool outputs."
+            }),
+            json!({
+                "capability_id": "read-items", "introduced_in": "9.1.0", "audience": "all",
+                "summary": "A feature the binary already has."
+            }),
+        ],
+    ));
+    let query = || {
+        Command::new(env!("CARGO_BIN_EXE_trace-index"))
+            .env("TRACE_INDEX_DIST_BASE_URL", &server.base_url)
+            .args([
+                "--config",
+                config.to_str().unwrap(),
+                "--db",
+                db.to_str().unwrap(),
+            ])
+            .args([
+                "query",
+                "template",
+                "run",
+                "recent-sessions",
+                "--format",
+                "tsv",
+            ])
+            .output()
+            .expect("query")
+    };
+    assert!(query().status.success());
+    assert_eq!(server.hits(), 0);
+
+    let check = || {
+        read_update_output(
+            agent_update_command(root, &config, &server).args(["--check", "--cached"]),
+        )
+    };
+    let notice = check();
+    assert_eq!(notice["status"], "matching_changes");
+    assert_eq!(notice["should_notify"], true);
+    assert_eq!(notice["latest_version"], "9.9.9");
+    assert_eq!(notice["recommended_version"], "9.9.9");
+    assert_eq!(notice["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(notice["changes"][0]["reason"], "general_update");
+    assert_eq!(notice["changes"][0]["introduced_in"], "9.1.0");
+    // A mirror check cannot offer an upgrade command against the default source.
+    assert!(notice.get("upgrade_command").is_none());
+    assert!(check()["should_notify"].as_bool().unwrap());
+    assert_eq!(server.hits(), 1);
+
+    let claim =
+        read_update_output(agent_update_command(root, &config, &server).args(["--claim", "9.9.9"]));
+    assert_eq!(claim["claimed"], true);
+    let token = claim["claim_token"].as_str().expect("claim token");
+    let ack = read_update_output(agent_update_command(root, &config, &server).args([
+        "--acknowledge",
+        "9.9.9",
+        "--claim-token",
+        token,
+    ]));
+    assert_eq!(ack["acknowledged_version"], "9.9.9");
+    assert_eq!(check()["should_notify"], false);
+    let queried = query();
+    assert!(queried.status.success() && queried.stderr.is_empty());
+    assert_eq!(server.hits(), 1);
+}
+
+#[test]
+fn requested_support_uses_the_compiled_and_published_inventories() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path();
+    let (_, config, _) = seed_tiny_index(root);
+    let server = MockReleaseServer::start(agent_manifest_with_inventory(
+        "9.9.9",
+        &[
+            json!({
+                "capability_id": "retired-template", "introduced_in": "0.7.0", "audience": "all",
+                "summary": "An old declaration for a removed template."
+            }),
+            json!({
+                "capability_id": "missing-template", "introduced_in": "0.7.0", "audience": "on_request",
+                "summary": "A template in the published binary but missing locally."
+            }),
+        ],
+        &json!({"templates": ["missing-template", "unannounced-template"], "runtimes": [], "features": []}),
+        &json!({"missing-template": "0.7.0", "unannounced-template": "9.0.0", "retired-template": "0.7.0"}),
+    ));
+    let check = |id: &str| {
+        read_update_output(agent_update_command(root, &config, &server).args([
+            "--check",
+            "--cached",
+            "--capability",
+            id,
+        ]))
+    };
+    let local = check("read-items");
+    assert_eq!(
+        local["requested_support"][0],
+        json!({
+            "id": "read-items", "kind": "capability", "installed": true, "latest_release": false
+        })
+    );
+    assert!(local.get("recommended_version").is_none());
+    let retired = check("retired-template");
+    assert_eq!(retired["requested_support"][0]["latest_release"], false);
+    assert_eq!(retired["changes"], json!([]));
+    assert!(retired.get("recommended_version").is_none());
+
+    let supported = check("missing-template");
+    assert_eq!(supported["requested_support"][0]["installed"], false);
+    assert_eq!(supported["requested_support"][0]["latest_release"], true);
+    assert_eq!(supported["changes"][0]["introduced_in"], "0.7.0");
+    assert_eq!(supported["recommended_version"], "9.9.9");
+    let without_notice = check("unannounced-template");
+    assert_eq!(without_notice["status"], "upgrade_available");
+    assert_eq!(
+        without_notice["requested_support"][0]["first_verified_release"],
+        "9.0.0"
+    );
+    assert_eq!(without_notice["recommended_version"], "9.9.9");
+    assert_eq!(without_notice["changes"], json!([]));
+    assert_eq!(server.hits(), 1);
+
+    let both = read_update_output(agent_update_command(root, &config, &server).args([
+        "--check",
+        "--cached",
+        "--capability",
+        "missing-template",
+        "--runtime",
+        "workbuddy",
+    ]));
+    assert_eq!(both["requested_support"][1]["installed"], true);
+    assert_eq!(both["requested_support"][1]["latest_release"], false);
+    assert!(both.get("recommended_version").is_none());
+}
+
+#[test]
+fn published_capability_requires_a_compatible_artifact_for_a_prebuilt_upgrade() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path();
+    let (_, config, _) = seed_tiny_index(root);
+    let manifest = json!({
+        "schema_version": 1,
+        "version": "9.9.9",
+        "artifacts": [],
+        "capabilities": {"templates": ["new-template"], "runtimes": [], "features": []}
+    });
+    let server = MockReleaseServer::start(HashMap::from([(
+        "/releases/latest/download/manifest.json".to_owned(),
+        serde_json::to_vec(&manifest).unwrap(),
+    )]));
+    let checked = read_update_output(agent_update_command(root, &config, &server).args([
+        "--check",
+        "--cached",
+        "--capability",
+        "new-template",
+    ]));
+    assert_eq!(checked["requested_support"][0]["latest_release"], true);
+    assert!(checked.get("recommended_version").is_none());
+    assert!(checked.get("upgrade_command").is_none());
+}
+
+#[test]
+fn release_declarations_without_a_compiled_inventory_do_not_trigger_notices() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path();
+    let (_, config, _) = seed_tiny_index(root);
+    let manifest = json!({
+        "schema_version": 1,
+        "version": "9.9.9",
+        "artifacts": [{"target": current_target()}],
+        "changes": [{
+            "capability_id": "unverified-template",
+            "audience": "all",
+            "summary": "A declaration without published capability evidence.",
+            "introduced_in": "9.9.9"
+        }]
+    });
+    let server = MockReleaseServer::start(HashMap::from([(
+        "/releases/latest/download/manifest.json".to_owned(),
+        serde_json::to_vec(&manifest).unwrap(),
+    )]));
+    let checked = read_update_output(agent_update_command(root, &config, &server).args([
+        "--check",
+        "--cached",
+        "--capability",
+        "unverified-template",
+    ]));
+    assert_eq!(checked["status"], "capabilities_unavailable");
+    assert_eq!(
+        checked["requested_support"][0]["latest_release"],
+        Value::Null
+    );
+    assert_eq!(checked["changes"], json!([]));
+    assert_eq!(checked["should_notify"], false);
+    assert!(checked.get("recommended_version").is_none());
+}
+
+#[test]
+fn agent_claim_is_exclusive_and_recoverable() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path();
+    let (_, config, _) = seed_tiny_index(root);
+    let server = MockReleaseServer::start(HashMap::new());
+    let command = || agent_update_command(root, &config, &server);
+    let claim_processes = [(); 2].map(|()| {
+        command()
+            .args(["--claim", "9.9.9"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn claim")
+    });
+    let results = claim_processes
+        .map(|child| parse_update_output(&child.wait_with_output().expect("wait for claim")));
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| result["claimed"] == true)
+            .count(),
+        1
+    );
+    let token = results
+        .iter()
+        .find_map(|result| result["claim_token"].as_str())
+        .expect("winning token");
+
+    let only_child = |path: &Path| fs::read_dir(path).unwrap().next().unwrap().unwrap().path();
+    let distribution = only_child(&root.join("version-cache.agent-notices"));
+    let executable = only_child(&distribution);
+    let state = executable.join("9.9.9.json");
+    let expired = json!({"state": "claimed", "token": token, "expires_at_ms": 0});
+    fs::write(state, expired.to_string()).expect("simulate a claim from an interrupted Agent");
+
+    let retried = read_update_output(command().args(["--claim", "9.9.9"]));
+    assert_eq!(retried["claimed"], true);
+    let new_token = retried["claim_token"].as_str().expect("reissued token");
+    assert_ne!(token, new_token);
+    let stale_ack = command()
+        .args(["--acknowledge", "9.9.9", "--claim-token", token])
+        .output()
+        .unwrap();
+    assert!(!stale_ack.status.success());
+    assert_eq!(
+        read_update_output(command().args(["--claim", "9.9.9"]))["claimed"],
+        false
+    );
+    for _ in 0..2 {
+        let result = read_update_output(command().args([
+            "--acknowledge",
+            "9.9.9",
+            "--claim-token",
+            new_token,
+        ]));
+        assert_eq!(result["acknowledged_version"], "9.9.9");
+    }
+    assert_eq!(
+        read_update_output(command().args(["--claim", "9.9.9"]))["claimed"],
+        false
+    );
+    assert_eq!(server.hits(), 0);
+}
+
+#[test]
+fn cached_agent_entry_point_requires_runtime_evidence_or_task_intent() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path();
+    let (_, config, off) = seed_tiny_index(root);
+    let server = MockReleaseServer::start(agent_manifest(
+        "9.9.9",
+        &[
+            json!({
+                "capability_id": "example-runtime", "introduced_in": "9.2.0", "audience": "runtime",
+                "runtime": "example-runtime", "trace_roots": [".example/sessions"],
+                "summary": "Index Example Runtime sessions."
+            }),
+            json!({
+                "capability_id": "opt-in-template", "introduced_in": "9.3.0", "audience": "on_request",
+                "summary": "Read opt-in template results."
+            }),
+        ],
+    ));
+    let check = |config: &Path, args: &[&str]| {
+        read_update_output(
+            agent_update_command(root, config, &server)
+                .args(["--check", "--cached"])
+                .args(args),
+        )
+    };
+    assert_eq!(check(&off, &[])["status"], "disabled");
+    assert_eq!(server.hits(), 0);
+    let trace_dir = root.join(".example/sessions");
+    fs::create_dir_all(&trace_dir).expect("create isolated Runtime root");
+    fs::write(trace_dir.join("readme.txt"), "").expect("non-trace file");
+    for index in 0..257 {
+        fs::create_dir(trace_dir.join(format!("project-{index:03}"))).expect("create project");
+    }
+    let trace_file = trace_dir.join("project-256").join("session.jsonl");
+    fs::write(&trace_file, "").expect("empty trace file");
+    assert_eq!(check(&config, &[])["status"], "no_matching_changes");
+
+    let explicit = check(&config, &["--runtime", "example-runtime"]);
+    assert_eq!(explicit["changes"][0]["reason"], "requested_runtime");
+    assert_eq!(explicit["changes"][0]["introduced_in"], "9.2.0");
+    let capability = check(&config, &["--capability", "opt-in-template", "--refresh"]);
+    assert_eq!(capability["changes"][0]["reason"], "requested_capability");
+    assert_eq!(capability["changes"][0]["introduced_in"], "9.3.0");
+    assert_eq!(server.hits(), 2);
+
+    fs::write(&trace_file, b"{\"event\":\"session_start\"}\n").expect("isolated trace file");
+    let local = check(&config, &[]);
+    assert_eq!(local["changes"].as_array().unwrap().len(), 1);
+    assert_eq!(local["changes"][0]["reason"], "local_trace");
+
+    fs::write(&trace_file, "").expect("empty trace file");
+    for index in 0..1025 {
+        fs::write(trace_dir.join(format!("other-{index}.txt")), "").expect("non-trace file");
+    }
+    let incomplete = check(&config, &[]);
+    assert_eq!(incomplete["status"], "runtime_discovery_incomplete");
+    assert_eq!(incomplete["runtime_discovery_incomplete"], true);
+    assert_eq!(incomplete["should_notify"], false);
+
+    let broken_server = MockReleaseServer::start(HashMap::new());
+    let unavailable = read_update_output(
+        agent_update_command(root, &config, &broken_server).args(["--check", "--cached"]),
+    );
+    assert_eq!(unavailable["status"], "unavailable");
+    assert_eq!(unavailable["should_notify"], false);
 }
