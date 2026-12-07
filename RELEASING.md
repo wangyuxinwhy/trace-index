@@ -62,11 +62,10 @@ curl --proto '=https' --tlsv1.2 -fsSL \
 
 Verify the GitHub Pages HTML, `llms.txt`, `llms-full.txt`, and at least one per-page Markdown URL. Never delete the previous distribution surface until all public verification succeeds.
 
-Using an earlier binary and Skill that support cached notices, start a new Agent
-session and make a normal Trace Index query. Verify that a broad update is shown
-once and can be acknowledged, a Runtime update stays quiet on a machine without
-matching traces, and an explicitly required Runtime or capability reports its
-earliest verified release when published evidence is available. On the first
-release of this entry point, run the same
-check with a staged newer manifest. Existing installations enable it by updating
-the executable and their copy of the Skill.
+Using an earlier binary that supports capability checks, explicitly request a
+missing capability with `update --check --cached --capability <ID>` (or
+`--runtime <NAME>`). Verify installed support, published support, and the earliest
+verified release when published evidence is available. Check that recommendations
+require an installable release satisfying all requested capabilities. Use a staged
+newer manifest for the first release of this entry point. Normal Help, Skill,
+and trace queries must not trigger an update check or a notice-delivery protocol.

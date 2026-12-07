@@ -210,22 +210,6 @@ fn run_update_command(
     database: Option<&std::path::Path>,
     metadata_db: Option<&std::path::Path>,
 ) -> Result<()> {
-    if let Some(version) = args.claim.as_deref() {
-        return print_envelope(&update::agent::claim(
-            version,
-            args.base_url.as_deref(),
-            args.allow_http,
-        )?);
-    }
-    if let (Some(version), Some(token)) = (args.acknowledge.as_deref(), args.claim_token.as_deref())
-    {
-        return print_envelope(&update::agent::acknowledge(
-            version,
-            token,
-            args.base_url.as_deref(),
-            args.allow_http,
-        )?);
-    }
     let loaded = config::load_selected(config_file, database, metadata_db).ok();
     if args.cached {
         return print_envelope(&update::agent::check(&update::agent::AgentUpdateOptions {

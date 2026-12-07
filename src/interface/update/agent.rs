@@ -1,33 +1,24 @@
-//! Cached release capability matching and acknowledgement for Agent entry points.
+//! On-demand release capability matching using the existing update cache.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::env;
-use std::fs::{self, File};
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
-use std::process;
+use std::fs;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use tempfile::tempdir;
 
 use super::{
-    CURRENT_VERSION, DEFAULT_DIST_BASE_URL, InstallMethod, curl_download, current_release_target,
-    detect_install_method_paths, is_newer_version, normalize_release_version, now_epoch_ms,
-    parse_semver, resolve_base_url, resolve_cache_path, update_check_disabled, validate_base_url,
-    write_cache,
+    CACHE_TTL_MS, CURRENT_VERSION, CachedUpdateCheck, DEFAULT_DIST_BASE_URL, InstallMethod,
+    curl_download, current_release_target, detect_install_method_paths, is_newer_version,
+    now_epoch_ms, parse_semver, read_cache, resolve_base_url, resolve_cache_path,
+    update_check_disabled, validate_base_url, write_cache,
 };
-use crate::ingest::source::is_trace_file;
 use crate::interface::capabilities::{Capabilities, valid_id};
 
 pub(crate) const CAPABILITY_ID: &str = "agent-update-notices";
 
-const CACHE_TTL_MS: u64 = 60 * 60 * 1000;
-const RETRY_TTL_MS: u64 = 5 * 60 * 1000;
-const CLAIM_TTL_MS: u64 = 5 * 60 * 1000;
 const MANIFEST_MAX_BYTES: u64 = 512 * 1024;
-const MAX_TRACE_ENTRIES: usize = 1024;
-const MAX_TRACE_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -54,7 +45,7 @@ struct Artifact {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-struct Manifest {
+pub(super) struct Manifest {
     schema_version: u32,
     version: String,
     artifacts: Vec<Artifact>,
@@ -65,17 +56,10 @@ struct Manifest {
     changes: Vec<ReleaseChange>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-struct CachedManifest {
-    checked_at_ms: u64,
-    manifest: Option<Manifest>,
-}
-
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum MatchReason {
     GeneralUpdate,
-    LocalTrace,
     RequestedRuntime,
     RequestedCapability,
 }
@@ -122,8 +106,6 @@ pub(crate) struct AgentUpdateReport<'a> {
     current_version: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     latest_version: Option<String>,
-    should_notify: bool,
-    runtime_discovery_incomplete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     recommended_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -163,8 +145,6 @@ fn report<'a>(options: &AgentUpdateOptions<'a>, installed: &Capabilities) -> Age
         status: "unavailable",
         current_version: CURRENT_VERSION,
         latest_version: None,
-        should_notify: false,
-        runtime_discovery_incomplete: false,
         recommended_version: None,
         upgrade_command: None,
         requested_support,
@@ -205,8 +185,7 @@ pub(crate) fn check<'a>(options: &AgentUpdateOptions<'a>) -> Result<AgentUpdateR
     let running = env::current_exe().context("failed to locate current executable")?;
     let executable = running.canonicalize().unwrap_or_else(|_| running.clone());
     let install_method = detect_install_method_paths(&running, &executable);
-    (result.changes, result.runtime_discovery_incomplete) =
-        match_capabilities(&manifest.changes, options, &installed, published);
+    result.changes = match_capabilities(&manifest.changes, options, &installed, published);
     let task_can_upgrade = if result.requested_support.is_empty() {
         !result.changes.is_empty()
     } else {
@@ -222,165 +201,39 @@ pub(crate) fn check<'a>(options: &AgentUpdateOptions<'a>) -> Result<AgentUpdateR
     result.status = if result.changes.is_empty() {
         if result.recommended_version.is_some() {
             "upgrade_available"
-        } else if result.runtime_discovery_incomplete {
-            "runtime_discovery_incomplete"
         } else {
             "no_matching_changes"
         }
     } else {
-        result.should_notify = notice_path(&base_url, &executable, &manifest.version)
-            .is_some_and(|path| notice_available(&path).unwrap_or(false));
         "matching_changes"
     };
     Ok(result)
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-enum NoticeState {
-    Claimed { token: String, expires_at_ms: u64 },
-    Acknowledged { token: String },
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct Claim {
-    claimed: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    claim_token: Option<String>,
-}
-
-/// Acquire the right to show a notice. A crashed caller's claim expires.
-pub(crate) fn claim(version: &str, base_url: Option<&str>, allow_http: bool) -> Result<Claim> {
-    let (_, path) = notice_location(version, base_url, allow_http)?;
-    let _lock = lock_notice(&path)?;
-    if !notice_available(&path)? {
-        return Ok(Claim {
-            claimed: false,
-            claim_token: None,
-        });
-    }
-    let now = now_epoch_ms();
-    let token = format!("{now}-{}", process::id());
-    write_cache(
-        &path,
-        &NoticeState::Claimed {
-            token: token.clone(),
-            expires_at_ms: now + CLAIM_TTL_MS,
-        },
-    )?;
-    Ok(Claim {
-        claimed: true,
-        claim_token: Some(token),
-    })
-}
-
-#[derive(Debug, Serialize)]
-pub(crate) struct Acknowledgement {
-    acknowledged_version: String,
-}
-
-/// Record display of one release for this executable and distribution.
-pub(crate) fn acknowledge(
-    version: &str,
-    claim_token: &str,
-    base_url: Option<&str>,
-    allow_http: bool,
-) -> Result<Acknowledgement> {
-    let (version, path) = notice_location(version, base_url, allow_http)?;
-    let _lock = lock_notice(&path)?;
-    match read_notice(&path)? {
-        Some(NoticeState::Claimed { token, .. }) if token == claim_token => {
-            write_cache(&path, &NoticeState::Acknowledged { token })?;
-        }
-        Some(NoticeState::Acknowledged { token }) if token == claim_token => {}
-        _ => anyhow::bail!("no matching notice claim for release {version}"),
-    }
-    Ok(Acknowledgement {
-        acknowledged_version: version,
-    })
-}
-
-fn notice_location(
-    version: &str,
-    base_url: Option<&str>,
-    allow_http: bool,
-) -> Result<(String, PathBuf)> {
-    let version = normalize_release_version(version)?;
-    let base_url = resolve_base_url(base_url)?;
-    validate_base_url(&base_url, allow_http)?;
-    let running = env::current_exe().context("failed to locate current executable")?;
-    let executable = running.canonicalize().unwrap_or(running);
-    let path = notice_path(&base_url, &executable, &version)
-        .context("cannot resolve the Trace Index update cache directory")?;
-    Ok((version, path))
-}
-
-fn lock_notice(path: &Path) -> Result<File> {
-    let directory = path.parent().context("notice path has no parent")?;
-    fs::create_dir_all(directory)?;
-    // Keep the lock on a separate file so atomic replacement of state keeps the same lock.
-    let lock = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path.with_extension("lock"))?;
-    lock.lock()?;
-    Ok(lock)
-}
-
-fn read_notice(path: &Path) -> Result<Option<NoticeState>> {
-    match fs::read(path) {
-        Ok(raw) => Ok(Some(serde_json::from_slice(&raw)?)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn notice_available(path: &Path) -> Result<bool> {
-    Ok(match read_notice(path)? {
-        None => true,
-        Some(NoticeState::Claimed { expires_at_ms, .. }) => expires_at_ms <= now_epoch_ms(),
-        Some(NoticeState::Acknowledged { .. }) => false,
-    })
-}
-
-fn notice_path(base_url: &str, executable: &Path, version: &str) -> Option<PathBuf> {
-    let distribution = blake3::hash(base_url.as_bytes()).to_hex();
-    let executable = blake3::hash(executable.as_os_str().as_encoded_bytes()).to_hex();
-    Some(
-        resolve_cache_path()?
-            .with_extension("agent-notices")
-            .join(distribution.as_str())
-            .join(executable.as_str())
-            .join(format!("{version}.json")),
-    )
-}
-
 fn cached_manifest(base_url: &str, allow_http: bool, refresh: bool) -> Option<Manifest> {
-    let distribution = blake3::hash(base_url.as_bytes()).to_hex();
-    let path = resolve_cache_path().map(|path| {
-        path.with_extension("agent-manifests")
-            .join(format!("{distribution}.json"))
-    });
+    let path = resolve_cache_path();
+    let previous = path
+        .as_ref()
+        .and_then(|path| read_cache(path))
+        .filter(|entry| entry.matches_source(base_url));
     if !refresh
-        && let Some(cached) = path
-            .as_ref()
-            .and_then(|path| fs::read(path).ok())
-            .and_then(|raw| serde_json::from_slice::<CachedManifest>(&raw).ok())
+        && let Some(cached) = previous.as_ref()
+        && cached.capabilities_checked
+        && now_epoch_ms().saturating_sub(cached.checked_at_ms) < CACHE_TTL_MS
     {
-        let ttl = if cached.manifest.is_some() {
-            CACHE_TTL_MS
-        } else {
-            RETRY_TTL_MS
-        };
-        if now_epoch_ms().saturating_sub(cached.checked_at_ms) < ttl {
-            return cached.manifest.filter(valid_manifest);
-        }
+        return previous?.manifest.filter(valid_manifest);
     }
-
-    let cached = CachedManifest {
+    let manifest = fetch_manifest(base_url, allow_http).filter(valid_manifest);
+    let latest_version = manifest
+        .as_ref()
+        .map(|manifest| manifest.version.clone())
+        .or_else(|| previous.and_then(|cached| cached.latest_version));
+    let cached = CachedUpdateCheck {
         checked_at_ms: now_epoch_ms(),
-        manifest: fetch_manifest(base_url, allow_http).filter(valid_manifest),
+        base_url: base_url.to_owned(),
+        latest_version,
+        capabilities_checked: true,
+        manifest,
     };
     if let Some(path) = path {
         let _ = write_cache(&path, &cached);
@@ -510,9 +363,7 @@ fn match_capabilities(
     options: &AgentUpdateOptions<'_>,
     installed: &Capabilities,
     published: &Capabilities,
-) -> (Vec<MatchedCapability>, bool) {
-    let home = env::var_os("HOME").and_then(|home| Path::new(&home).canonicalize().ok());
-    let mut root_evidence = HashMap::new();
+) -> Vec<MatchedCapability> {
     let mut matches: Vec<_> = changes
         .iter()
         .filter(|change| {
@@ -529,22 +380,13 @@ fn match_capabilities(
                 MatchReason::RequestedCapability
             } else if change.runtime.is_some() && options.runtime == change.runtime.as_deref() {
                 MatchReason::RequestedRuntime
+            } else if options.capability.is_none()
+                && options.runtime.is_none()
+                && matches!(change.audience, Audience::All)
+            {
+                MatchReason::GeneralUpdate
             } else {
-                match change.audience {
-                    Audience::All => MatchReason::GeneralUpdate,
-                    Audience::Runtime
-                        if change.trace_roots.iter().any(|root| {
-                            *root_evidence.entry(root.clone()).or_insert_with(|| {
-                                home.as_ref().map_or(TraceEvidence::Incomplete, |home| {
-                                    probe_trace_root(home, root)
-                                })
-                            }) == TraceEvidence::Found
-                        }) =>
-                    {
-                        MatchReason::LocalTrace
-                    }
-                    Audience::Runtime | Audience::OnRequest => return None,
-                }
+                return None;
             };
             Some(MatchedCapability {
                 capability_id: change.capability_id.clone(),
@@ -560,79 +402,8 @@ fn match_capabilities(
             MatchReason::RequestedCapability => 0,
             MatchReason::RequestedRuntime => 1,
             MatchReason::GeneralUpdate => 2,
-            MatchReason::LocalTrace => 3,
         };
         (priority, parse_semver(&change.introduced_in))
     });
-    let incomplete = root_evidence
-        .values()
-        .any(|evidence| *evidence == TraceEvidence::Incomplete);
-    (matches, incomplete)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TraceEvidence {
-    Found,
-    Absent,
-    Incomplete,
-}
-
-/// A known Runtime root with a regular trace file is sufficient for a scoped notice.
-fn probe_trace_root(home: &Path, root: &str) -> TraceEvidence {
-    let root = match home.join(root).canonicalize() {
-        Ok(root) => root,
-        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return TraceEvidence::Absent;
-        }
-        Err(_) => return TraceEvidence::Incomplete,
-    };
-    if !root.starts_with(home) {
-        return TraceEvidence::Absent;
-    }
-    let mut remaining = MAX_TRACE_ENTRIES;
-    visit_trace_directory(&root, 0, &mut remaining)
-}
-
-fn visit_trace_directory(path: &Path, depth: usize, remaining: &mut usize) -> TraceEvidence {
-    // Dive into projects as they are found rather than spending the budget on the parent listing.
-    let Ok(entries) = fs::read_dir(path) else {
-        return TraceEvidence::Incomplete;
-    };
-    let mut incomplete = false;
-    for entry in entries {
-        if *remaining == 0 {
-            return TraceEvidence::Incomplete;
-        }
-        *remaining -= 1;
-        let Ok(entry) = entry else {
-            incomplete = true;
-            continue;
-        };
-        let Ok(kind) = entry.file_type() else {
-            incomplete = true;
-            continue;
-        };
-        if kind.is_dir() {
-            if depth == MAX_TRACE_DEPTH {
-                incomplete = true;
-                continue;
-            }
-            match visit_trace_directory(&entry.path(), depth + 1, remaining) {
-                TraceEvidence::Found => return TraceEvidence::Found,
-                TraceEvidence::Incomplete => incomplete = true,
-                TraceEvidence::Absent => {}
-            }
-        } else if kind.is_file() && is_trace_file(&entry.path()) {
-            match entry.metadata() {
-                Ok(metadata) if metadata.len() > 0 => return TraceEvidence::Found,
-                Ok(_) => {}
-                Err(_) => incomplete = true,
-            }
-        }
-    }
-    if incomplete {
-        TraceEvidence::Incomplete
-    } else {
-        TraceEvidence::Absent
-    }
+    matches
 }

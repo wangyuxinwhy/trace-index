@@ -21,11 +21,7 @@ pub(crate) const ROOT_AFTER_HELP: &str = r"Start here (for Agents):
   trace-index query template run session-transcript -p session=<ID> --format tsv
   trace-index docs get start-here
   trace-index schema list
-  trace-index schema capabilities
 
-  Optional on first use per session: `trace-index update --check --cached`
-  reports relevant release capabilities. A missing or stale cache can trigger
-  a network request and a local cache write. Skip this check for offline work.
 
   Built-in templates (* = required; run `query template show <NAME>` for full params/SQL):
     recent-sessions      List recently active sessions (runtime, cwd, since, until)
@@ -206,33 +202,22 @@ const UPDATE_AFTER_HELP: &str = r"Behavior:
   checks with TRACE_INDEX_NO_UPDATE_CHECK=1 or `update_check = false`).
 
   Inspect installed capabilities offline with `schema capabilities`.
-  Agents: use --check --cached for data.changes and data.should_notify. This uses a
-  one-hour cache (five minutes after failure), respects passive-check opt-outs,
-  and reports unavailable metadata without blocking a trace query. Use the
-  exact published capability ID or canonical Runtime key with --capability
-  or --runtime. For task matches, look for requested_capability or
-  requested_runtime in data.changes[].reason. Other matches may be general
-  updates. Use --refresh after finding a missing capability.
+  When a task encounters a missing capability or asks about upgrades, use
+  --check --cached with --capability <ID> or --runtime <NAME>. This reuses
+  the 24h update cache and passive-check opt-outs. --refresh fetches again.
+  The explicit check may contact the release source and write the cache;
+  normal trace queries never run it automatically.
   data.requested_support reports installed and latest_release support and
   first_verified_release when known. A null latest_release means unknown.
-  A recommended version requires an installable release. For task checks,
-  it must support every requirement and add at least one missing capability.
-  For general checks, it must include a matching change.
-  data.runtime_discovery_incomplete means the bounded probe of standard
-  HOME-relative Runtime roots could not establish complete coverage.
-  Before showing a notice, use --claim with data.latest_version and show it
-  only if data.claimed is true. After display, use --acknowledge with that
-  version and --claim-token from data.claim_token. Claims expire after five
-  minutes. Use the same executable, distribution, and cache for all three
-  calls. Agents sharing those settings deduplicate delivery by release.
-  Claiming and acknowledgement do not contact the release source.
-  The default distribution may include an upgrade command in checked results.
+  data.recommended_version requires an installable release that supports
+  every task requirement and adds at least one missing capability. Without
+  task requirements, data.changes lists broadly useful missing capabilities.
+  The default distribution may include an upgrade command. Upgrade only
+  when requested.
 
 Examples:
   trace-index update --check
   trace-index update --check --cached
-  trace-index update --claim <RELEASE_VERSION>
-  trace-index update --acknowledge <RELEASE_VERSION> --claim-token <TOKEN>
   trace-index update
   trace-index update --version 0.8.0";
 
@@ -468,7 +453,7 @@ pub(crate) struct UpdateArgs {
     #[arg(long, requires = "check", conflicts_with_all = ["version", "force"])]
     pub(crate) cached: bool,
 
-    /// Fetch release metadata even if the Agent update cache is fresh.
+    /// Fetch release metadata even if the update cache is fresh.
     #[arg(long, requires = "cached")]
     pub(crate) refresh: bool,
 
@@ -479,18 +464,6 @@ pub(crate) struct UpdateArgs {
     /// Include an update that adds this Runtime required for the current task.
     #[arg(long, requires = "cached", value_name = "NAME")]
     pub(crate) runtime: Option<String>,
-
-    /// Atomically reserve a release notice before displaying it.
-    #[arg(long, conflicts_with_all = ["check", "version", "force", "acknowledge"], value_name = "VERSION")]
-    pub(crate) claim: Option<String>,
-
-    /// Record that the Agent displayed a claimed release notice.
-    #[arg(long, requires = "claim_token", conflicts_with_all = ["check", "version", "force"], value_name = "VERSION")]
-    pub(crate) acknowledge: Option<String>,
-
-    /// Token returned by the claim for the same release source and version.
-    #[arg(long, requires = "acknowledge", value_name = "TOKEN")]
-    pub(crate) claim_token: Option<String>,
 
     /// Install a specific release version instead of the latest published release.
     #[arg(long, value_name = "VERSION")]

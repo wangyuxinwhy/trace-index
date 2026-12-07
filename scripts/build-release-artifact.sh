@@ -9,7 +9,8 @@ Usage: scripts/build-release-artifact.sh [--target TARGET] --output-root DIR [--
 Build trace-index with Cargo, then package it with package-release.sh. TARGET
 defaults to rustc's host triple. VERSION, when supplied, is checked against the
 Cargo package version; release CI uses that check to reject a tag/version
-mismatch. Native binaries also execute `--version` before packaging.
+mismatch. Host-runnable binaries also execute `--version` and export compiled
+capabilities before packaging, including static musl binaries on GNU Linux.
 EOF
 }
 
@@ -89,7 +90,13 @@ ARGS=(
     --output-root "$OUTPUT_ROOT"
 )
 ARGS+=(--version "$VERSION")
-if [ "$TARGET" != "$HOST_TARGET" ]; then
+HOST_RUNNABLE=0
+case "$HOST_TARGET:$TARGET" in
+    "$TARGET:$TARGET"|x86_64-unknown-linux-gnu:x86_64-unknown-linux-musl)
+        HOST_RUNNABLE=1
+        ;;
+esac
+if [ "$HOST_RUNNABLE" -eq 0 ]; then
     echo "==> Cross target $TARGET cannot be executed on $HOST_TARGET; deferring the executable version check to installation" >&2
     ARGS+=(--skip-binary-version-check)
 fi

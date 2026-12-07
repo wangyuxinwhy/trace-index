@@ -3,6 +3,8 @@
 
 import json
 import pathlib
+import os
+import subprocess
 import runpy
 import tempfile
 import unittest
@@ -121,6 +123,61 @@ class ReleaseChangesTest(unittest.TestCase):
             validate([{**BOUNDARY, "capability_id": "nonexistent"}], inventory)
         with self.assertRaisesRegex(ValueError, "missing from the compiled Runtime inventory"):
             validate([{**BOUNDARY, "audience": "runtime", "runtime": "unknown-runtime"}], inventory)
+
+
+class ReleaseArtifactTest(unittest.TestCase):
+    def test_host_runnable_builds_publish_their_own_capability_report(self):
+        repo = pathlib.Path(__file__).resolve().parent.parent
+        for target, runnable in [
+            ("x86_64-unknown-linux-gnu", True),
+            ("x86_64-unknown-linux-musl", True),
+            ("aarch64-unknown-linux-gnu", False),
+        ]:
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temp:
+                root = pathlib.Path(temp)
+                tools = root / "tools"
+                tools.mkdir()
+                rustc = tools / "rustc"
+                rustc.write_text("#!/bin/sh\necho 'host: x86_64-unknown-linux-gnu'\n")
+                rustc.chmod(0o755)
+                cargo = tools / "cargo"
+                cargo.write_text("""#!/usr/bin/env python3
+import os, pathlib, sys
+if sys.argv[1] == 'pkgid':
+    print('path+file:///fixture#0.8.0')
+else:
+    target = sys.argv[sys.argv.index('--target') + 1]
+    binary = pathlib.Path(os.environ['CARGO_TARGET_DIR']) / target / 'release' / 'trace-index'
+    binary.parent.mkdir(parents=True)
+    binary.write_text('''#!/bin/sh
+case "$*" in
+    --version) echo "trace-index 0.8.0" ;;
+    "schema capabilities") echo '{"data":{"schema_version":1,"version":"0.8.0","capabilities":{"templates":["fixture"],"runtimes":[],"features":[]}}}' ;;
+    *) exit 1 ;;
+esac
+''')
+    binary.chmod(0o755)
+""")
+                cargo.chmod(0o755)
+                env = {**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"],
+                       "CARGO_TARGET_DIR": str(root / "target")}
+                result = subprocess.run(
+                    [str(repo / "scripts/build-release-artifact.sh"), "--target", target,
+                     "--output-root", str(root / "dist")],
+                    text=True, capture_output=True, env=env, check=True,
+                )
+                archive = pathlib.Path(result.stdout.strip())
+                self.assertTrue(archive.is_file())
+                report = pathlib.Path(str(archive) + ".capabilities.json")
+                self.assertEqual(report.exists(), runnable)
+                if runnable:
+                    manifest = {"version": "0.8.0", "artifacts": [{
+                        "target": target, "archive": archive.name,
+                    }]}
+                    self.assertEqual(
+                        release["assembled_inventory"](manifest, archive.parent, required=True),
+                        {"templates": ["fixture"], "runtimes": [], "features": []},
+                    )
 
 
 if __name__ == "__main__":

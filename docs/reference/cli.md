@@ -60,11 +60,10 @@ Use `trace-index --help`, `trace-index <noun> --help`, and `trace-index <noun> <
 
 `update` in upgrade mode can replace the current executable. `update --check`
 only inspects release information and may write a local cache. Add `--cached`
-for task- and Runtime-relevant capability matches. `update --claim VERSION`
-reserves display of a notice across Agents using the same executable, release
-source, and update cache. `update --acknowledge VERSION --claim-token TOKEN`
-records delivery in that cache. See `trace-index update --help`
-for the exact arguments and defaults.
+for an on-demand capability lookup when a task encounters missing support or
+explicitly asks about upgrades. It reuses the 24-hour update cache and honors
+passive-check opt-outs; `--refresh` bypasses the cache. Routine trace queries
+need no update check. See `trace-index update --help` for arguments and defaults.
 
 `schema capabilities` lists the binary's built-in templates, Runtimes, and
 feature IDs offline. Use `query template list` to discover configured templates.

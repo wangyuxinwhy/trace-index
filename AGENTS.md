@@ -29,7 +29,7 @@
 - Add a stable capability ID and a concise user benefit to `release/changes.json` for an important new workflow, a Runtime adapter, or a capability Agents may explicitly request. Routine fixes are covered by the changelog.
 - Use an ID emitted by the implementing binary's `schema capabilities`. Templates and Runtime keys come from their existing registries. Register other IDs with the implementing feature and verify the declaration against the compiled CLI.
 - Review the audience with the implementation. Use `all` for broadly useful releases, `runtime` for updates that matter to a known Runtime, and `on_request` for a capability that should surface only when named in a task.
-- For Runtime notices, use the canonical Runtime ID and, where available, standard HOME-relative trace roots that can be checked from an older binary. Keep capability IDs stable and leave their introduction version to release assembly. The explicit versions in the initial catalog backfill entries published before the catalog existed.
+- Use canonical Runtime IDs for Runtime-scoped declarations. Keep capability IDs stable and leave their introduction version to release assembly. The explicit versions in the initial catalog backfill entries published before the catalog existed. Capability checks are on-demand; do not add startup checks or notice-delivery protocols to the Agent query workflow.
 
 ## Agent-facing generalization review
 

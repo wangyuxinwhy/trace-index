@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{Read as _, Write as _};
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -202,9 +202,16 @@ fn seed_tiny_index(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf, std::
     (db_path, config_enabled, config_disabled)
 }
 
-fn run_cached_cmd(cache_path: &Path, args: &[&str], env_disable: bool) -> std::process::Output {
+fn run_cached_cmd(
+    cache_path: &Path,
+    base_url: &str,
+    args: &[&str],
+    env_disable: bool,
+) -> std::process::Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_trace-index"));
     cmd.env_remove("CI")
+        .env("TRACE_INDEX_DIST_BASE_URL", base_url)
+        .env("TRACE_INDEX_ALLOW_HTTP", "1")
         .env("TRACE_INDEX_UPDATE_CACHE", cache_path);
     if env_disable {
         cmd.env("TRACE_INDEX_NO_UPDATE_CHECK", "1");
@@ -233,6 +240,7 @@ fn update_check_and_option_b_cached_notices_respect_zero_pollution_and_opt_out()
     // 1. Explicit `update --check` discovers 9.9.9 and writes the 24h cache.
     let check_out = run_cached_cmd(
         &cache_path,
+        &server.base_url,
         &[
             "update",
             "--check",
@@ -260,6 +268,7 @@ fn update_check_and_option_b_cached_notices_respect_zero_pollution_and_opt_out()
     for sub in [["index", "status"], ["config", "check"]] {
         let out = run_cached_cmd(
             &cache_path,
+            &server.base_url,
             &["--config", cfg_on, "--db", db_str, sub[0], sub[1]],
             false,
         );
@@ -273,6 +282,7 @@ fn update_check_and_option_b_cached_notices_respect_zero_pollution_and_opt_out()
     // 3. Opt-out via `update_check = false` and via `TRACE_INDEX_NO_UPDATE_CHECK=1` omits `data.update`.
     let off_cfg = run_cached_cmd(
         &cache_path,
+        &server.base_url,
         &["--config", cfg_off, "--db", db_str, "config", "check"],
         false,
     );
@@ -282,6 +292,7 @@ fn update_check_and_option_b_cached_notices_respect_zero_pollution_and_opt_out()
 
     let off_env = run_cached_cmd(
         &cache_path,
+        &server.base_url,
         &["--config", cfg_on, "--db", db_str, "index", "status"],
         true,
     );
@@ -292,6 +303,7 @@ fn update_check_and_option_b_cached_notices_respect_zero_pollution_and_opt_out()
     // 4. Hot-path `query template run --format tsv` NEVER hits network and keeps stderr 100% empty.
     let q_out = run_cached_cmd(
         &cache_path,
+        &server.base_url,
         &[
             "--config",
             cfg_on,
@@ -565,7 +577,7 @@ fn parse_update_output(out: &Output) -> Value {
 }
 
 #[test]
-fn cached_agent_entry_point_matches_and_acknowledges_general_updates() {
+fn explicit_capability_checks_are_cached_without_affecting_trace_queries() {
     let dir = tempdir().expect("tempdir");
     let root = dir.path();
     let (db, config, _) = seed_tiny_index(root);
@@ -612,7 +624,6 @@ fn cached_agent_entry_point_matches_and_acknowledges_general_updates() {
     };
     let notice = check();
     assert_eq!(notice["status"], "matching_changes");
-    assert_eq!(notice["should_notify"], true);
     assert_eq!(notice["latest_version"], "9.9.9");
     assert_eq!(notice["recommended_version"], "9.9.9");
     assert_eq!(notice["changes"].as_array().unwrap().len(), 1);
@@ -620,21 +631,15 @@ fn cached_agent_entry_point_matches_and_acknowledges_general_updates() {
     assert_eq!(notice["changes"][0]["introduced_in"], "9.1.0");
     // A mirror check cannot offer an upgrade command against the default source.
     assert!(notice.get("upgrade_command").is_none());
-    assert!(check()["should_notify"].as_bool().unwrap());
+    assert_eq!(check()["status"], "matching_changes");
     assert_eq!(server.hits(), 1);
 
-    let claim =
-        read_update_output(agent_update_command(root, &config, &server).args(["--claim", "9.9.9"]));
-    assert_eq!(claim["claimed"], true);
-    let token = claim["claim_token"].as_str().expect("claim token");
-    let ack = read_update_output(agent_update_command(root, &config, &server).args([
-        "--acknowledge",
-        "9.9.9",
-        "--claim-token",
-        token,
-    ]));
-    assert_eq!(ack["acknowledged_version"], "9.9.9");
-    assert_eq!(check()["should_notify"], false);
+    let cached: Value =
+        serde_json::from_slice(&fs::read(root.join("version-cache.json")).unwrap()).unwrap();
+    assert!(cached["capabilities_checked"].as_bool().unwrap());
+    assert_eq!(cached["manifest"]["version"], "9.9.9");
+    assert!(!root.join("version-cache.agent-manifests").exists());
+    assert!(!root.join("version-cache.agent-notices").exists());
     let queried = query();
     assert!(queried.status.success() && queried.stderr.is_empty());
     assert_eq!(server.hits(), 1);
@@ -767,77 +772,11 @@ fn release_declarations_without_a_compiled_inventory_do_not_trigger_notices() {
         Value::Null
     );
     assert_eq!(checked["changes"], json!([]));
-    assert_eq!(checked["should_notify"], false);
     assert!(checked.get("recommended_version").is_none());
 }
 
 #[test]
-fn agent_claim_is_exclusive_and_recoverable() {
-    let dir = tempdir().expect("tempdir");
-    let root = dir.path();
-    let (_, config, _) = seed_tiny_index(root);
-    let server = MockReleaseServer::start(HashMap::new());
-    let command = || agent_update_command(root, &config, &server);
-    let claim_processes = [(); 2].map(|()| {
-        command()
-            .args(["--claim", "9.9.9"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn claim")
-    });
-    let results = claim_processes
-        .map(|child| parse_update_output(&child.wait_with_output().expect("wait for claim")));
-    assert_eq!(
-        results
-            .iter()
-            .filter(|result| result["claimed"] == true)
-            .count(),
-        1
-    );
-    let token = results
-        .iter()
-        .find_map(|result| result["claim_token"].as_str())
-        .expect("winning token");
-
-    let only_child = |path: &Path| fs::read_dir(path).unwrap().next().unwrap().unwrap().path();
-    let distribution = only_child(&root.join("version-cache.agent-notices"));
-    let executable = only_child(&distribution);
-    let state = executable.join("9.9.9.json");
-    let expired = json!({"state": "claimed", "token": token, "expires_at_ms": 0});
-    fs::write(state, expired.to_string()).expect("simulate a claim from an interrupted Agent");
-
-    let retried = read_update_output(command().args(["--claim", "9.9.9"]));
-    assert_eq!(retried["claimed"], true);
-    let new_token = retried["claim_token"].as_str().expect("reissued token");
-    assert_ne!(token, new_token);
-    let stale_ack = command()
-        .args(["--acknowledge", "9.9.9", "--claim-token", token])
-        .output()
-        .unwrap();
-    assert!(!stale_ack.status.success());
-    assert_eq!(
-        read_update_output(command().args(["--claim", "9.9.9"]))["claimed"],
-        false
-    );
-    for _ in 0..2 {
-        let result = read_update_output(command().args([
-            "--acknowledge",
-            "9.9.9",
-            "--claim-token",
-            new_token,
-        ]));
-        assert_eq!(result["acknowledged_version"], "9.9.9");
-    }
-    assert_eq!(
-        read_update_output(command().args(["--claim", "9.9.9"]))["claimed"],
-        false
-    );
-    assert_eq!(server.hits(), 0);
-}
-
-#[test]
-fn cached_agent_entry_point_requires_runtime_evidence_or_task_intent() {
+fn runtime_and_optional_capability_checks_require_explicit_task_intent() {
     let dir = tempdir().expect("tempdir");
     let root = dir.path();
     let (_, config, off) = seed_tiny_index(root);
@@ -867,11 +806,8 @@ fn cached_agent_entry_point_requires_runtime_evidence_or_task_intent() {
     let trace_dir = root.join(".example/sessions");
     fs::create_dir_all(&trace_dir).expect("create isolated Runtime root");
     fs::write(trace_dir.join("readme.txt"), "").expect("non-trace file");
-    for index in 0..257 {
-        fs::create_dir(trace_dir.join(format!("project-{index:03}"))).expect("create project");
-    }
-    let trace_file = trace_dir.join("project-256").join("session.jsonl");
-    fs::write(&trace_file, "").expect("empty trace file");
+    let trace_file = trace_dir.join("session.jsonl");
+    fs::write(&trace_file, b"{\"event\":\"session_start\"}\n").expect("isolated trace file");
     assert_eq!(check(&config, &[])["status"], "no_matching_changes");
 
     let explicit = check(&config, &["--runtime", "example-runtime"]);
@@ -882,24 +818,106 @@ fn cached_agent_entry_point_requires_runtime_evidence_or_task_intent() {
     assert_eq!(capability["changes"][0]["introduced_in"], "9.3.0");
     assert_eq!(server.hits(), 2);
 
-    fs::write(&trace_file, b"{\"event\":\"session_start\"}\n").expect("isolated trace file");
-    let local = check(&config, &[]);
-    assert_eq!(local["changes"].as_array().unwrap().len(), 1);
-    assert_eq!(local["changes"][0]["reason"], "local_trace");
-
-    fs::write(&trace_file, "").expect("empty trace file");
-    for index in 0..1025 {
-        fs::write(trace_dir.join(format!("other-{index}.txt")), "").expect("non-trace file");
-    }
-    let incomplete = check(&config, &[]);
-    assert_eq!(incomplete["status"], "runtime_discovery_incomplete");
-    assert_eq!(incomplete["runtime_discovery_incomplete"], true);
-    assert_eq!(incomplete["should_notify"], false);
+    assert_eq!(check(&config, &[])["changes"], json!([]));
 
     let broken_server = MockReleaseServer::start(HashMap::new());
     let unavailable = read_update_output(
         agent_update_command(root, &config, &broken_server).args(["--check", "--cached"]),
     );
     assert_eq!(unavailable["status"], "unavailable");
-    assert_eq!(unavailable["should_notify"], false);
+}
+
+#[test]
+fn capability_checks_share_the_passive_cache_and_expire_after_twenty_four_hours() {
+    let dir = tempdir().expect("tempdir");
+    let root = dir.path();
+    let (db, config, _) = seed_tiny_index(root);
+    let first = MockReleaseServer::start(agent_manifest("9.9.9", &[]));
+    let check = |server: &MockReleaseServer| {
+        read_update_output(
+            agent_update_command(root, &config, server).args(["--check", "--cached"]),
+        )
+    };
+    assert_eq!(check(&first)["latest_version"], "9.9.9");
+    let cache_path = root.join("version-cache.json");
+    let status = Command::new(env!("CARGO_BIN_EXE_trace-index"))
+        .env_remove("CI")
+        .env_remove("TRACE_INDEX_NO_UPDATE_CHECK")
+        .env("TRACE_INDEX_DIST_BASE_URL", &first.base_url)
+        .env("TRACE_INDEX_ALLOW_HTTP", "1")
+        .env("TRACE_INDEX_UPDATE_CACHE", &cache_path)
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+            "index",
+            "status",
+        ])
+        .output()
+        .unwrap();
+    assert!(status.status.success() && status.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&status.stdout).unwrap()["data"]["update"]["latest_version"],
+        "9.9.9"
+    );
+    assert_eq!(first.hits(), 1);
+    let mut cached: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+    let now = cached["checked_at_ms"].as_u64().unwrap();
+    cached["checked_at_ms"] = json!(now - 2 * 60 * 60 * 1000);
+    fs::write(&cache_path, cached.to_string()).unwrap();
+    check(&first);
+    assert_eq!(first.hits(), 1, "reuse the existing 24-hour TTL");
+    cached["checked_at_ms"] = json!(now - 25 * 60 * 60 * 1000);
+    fs::write(&cache_path, cached.to_string()).unwrap();
+    check(&first);
+    assert_eq!(first.hits(), 2, "refresh an expired cache");
+    let second = MockReleaseServer::start(agent_manifest("8.8.8", &[]));
+    assert_eq!(check(&second)["latest_version"], "8.8.8");
+    assert_eq!(
+        second.hits(),
+        1,
+        "do not reuse a different distribution's manifest"
+    );
+}
+
+#[test]
+fn capability_lookup_caches_unavailability_and_refresh_is_explicit() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let (_, config, _) = seed_tiny_index(root);
+    let server = MockReleaseServer::start(HashMap::new());
+    for _ in 0..2 {
+        let checked = read_update_output(agent_update_command(root, &config, &server).args([
+            "--check",
+            "--cached",
+            "--capability",
+            "missing-template",
+        ]));
+        assert_eq!(checked["status"], "unavailable");
+        assert_eq!(
+            checked["requested_support"][0]["latest_release"],
+            Value::Null
+        );
+        assert!(checked.get("recommended_version").is_none());
+    }
+    assert_eq!(server.hits(), 1);
+    read_update_output(agent_update_command(root, &config, &server).args([
+        "--check",
+        "--cached",
+        "--refresh",
+    ]));
+    assert_eq!(server.hits(), 2);
+    for args in [
+        ["--claim", "9.9.9"],
+        ["--acknowledge", "9.9.9"],
+        ["--claim-token", "token"],
+    ] {
+        let output = agent_update_command(root, &config, &server)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+    }
+    assert_eq!(server.hits(), 2);
 }
