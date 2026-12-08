@@ -35,6 +35,14 @@ trace-index-vVERSION-aarch64-apple-darwin.tar.gz
 
 Every archive has a sibling `.sha256`. The draft also contains `install.sh`, `latest`, and `manifest.json`.
 
+The release workflow exports `schema capabilities` from each native binary.
+Release assembly requires all target inventories to agree and validates the
+tagged `release/changes.json` against that inventory. The manifest includes
+both the compiled capabilities and the notice declarations. The earliest
+verified version of each compiled capability carries forward from the
+preceding published stable manifest, including capabilities without notices.
+On a draft, inspect `capabilities` and `changes` alongside the install targets.
+
 ## Publish
 
 Inspect and install the draft assets before the irreversible crate publication:
@@ -53,3 +61,11 @@ curl --proto '=https' --tlsv1.2 -fsSL \
 ```
 
 Verify the GitHub Pages HTML, `llms.txt`, `llms-full.txt`, and at least one per-page Markdown URL. Never delete the previous distribution surface until all public verification succeeds.
+
+Using an earlier binary that supports capability checks, explicitly request a
+missing capability with `update --check --cached --capability <ID>` (or
+`--runtime <NAME>`). Verify installed support, published support, and the earliest
+verified release when published evidence is available. Check that recommendations
+require an installable release satisfying all requested capabilities. Use a staged
+newer manifest for the first release of this entry point. Normal Help, Skill,
+and trace queries must not trigger an update check or a notice-delivery protocol.

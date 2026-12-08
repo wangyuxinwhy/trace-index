@@ -22,6 +22,7 @@ pub(crate) const ROOT_AFTER_HELP: &str = r"Start here (for Agents):
   trace-index docs get start-here
   trace-index schema list
 
+
   Built-in templates (* = required; run `query template show <NAME>` for full params/SQL):
     recent-sessions      List recently active sessions (runtime, cwd, since, until)
     search-sessions      FTS candidate hits aggregated by session (query*, runtime, exclude_session, cwd, roles, since, until, min_hits)
@@ -191,17 +192,32 @@ Example:
   trace-index index watch uninstall";
 
 const UPDATE_AFTER_HELP: &str = r"Behavior:
-  Checks GitHub Releases (or TRACE_INDEX_DIST_BASE_URL / --base-url) for a
-  newer trace-index version and, unless --check is passed, downloads the
-  platform archive, verifies its SHA-256 digest, archive contents, and
-  --version output, then atomically replaces the current executable.
+  In upgrade mode, checks GitHub Releases (or TRACE_INDEX_DIST_BASE_URL /
+  --base-url), downloads the platform archive, verifies its SHA-256 digest,
+  archive contents, and --version output, then atomically replaces the
+  current executable. --check only inspects the release and can write a cache.
   Detects Cargo/Homebrew installs and reports package-manager upgrade
   instructions unless --force is passed. Updates the 24h local cache used
   by passive update hints on `index status` and `config check` (disable passive
   checks with TRACE_INDEX_NO_UPDATE_CHECK=1 or `update_check = false`).
 
+  Inspect installed capabilities offline with `schema capabilities`.
+  When a task encounters a missing capability or asks about upgrades, use
+  --check --cached with --capability <ID> or --runtime <NAME>. This reuses
+  the 24h update cache and passive-check opt-outs. --refresh fetches again.
+  The explicit check may contact the release source and write the cache;
+  normal trace queries never run it automatically.
+  data.requested_support reports installed and latest_release support and
+  first_verified_release when known. A null latest_release means unknown.
+  data.recommended_version requires an installable release that supports
+  every task requirement and adds at least one missing capability. Without
+  task requirements, data.changes lists broadly useful missing capabilities.
+  The default distribution may include an upgrade command. Upgrade only
+  when requested.
+
 Examples:
   trace-index update --check
+  trace-index update --check --cached
   trace-index update
   trace-index update --version 0.8.0";
 
@@ -394,7 +410,7 @@ enum Command {
         command: IndexCommand,
     },
 
-    /// Describe the stable public SQL query contract.
+    /// Describe the public SQL query contract and compiled capabilities.
     Schema {
         #[command(subcommand)]
         command: SchemaCommand,
@@ -424,10 +440,30 @@ enum Command {
 }
 
 #[derive(Debug, Args)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Clap validates independent CLI switches"
+)]
 pub(crate) struct UpdateArgs {
     /// Only check for a newer release without downloading or replacing the binary.
     #[arg(long)]
     pub(crate) check: bool,
+
+    /// Match published capabilities using a bounded, cached release check.
+    #[arg(long, requires = "check", conflicts_with_all = ["version", "force"])]
+    pub(crate) cached: bool,
+
+    /// Fetch release metadata even if the update cache is fresh.
+    #[arg(long, requires = "cached")]
+    pub(crate) refresh: bool,
+
+    /// Include an update that adds the capability required for the current task.
+    #[arg(long, requires = "cached", value_name = "ID")]
+    pub(crate) capability: Option<String>,
+
+    /// Include an update that adds this Runtime required for the current task.
+    #[arg(long, requires = "cached", value_name = "NAME")]
+    pub(crate) runtime: Option<String>,
 
     /// Install a specific release version instead of the latest published release.
     #[arg(long, value_name = "VERSION")]
@@ -677,6 +713,9 @@ struct IndexSyncArgs {
 enum SchemaCommand {
     /// List public SQL relations and their descriptions.
     List,
+
+    /// List compiled query templates, Runtimes, and features without opening an index.
+    Capabilities,
 
     /// Get one or more public SQL relations' schemas.
     #[command(after_help = SCHEMA_GET_AFTER_HELP)]

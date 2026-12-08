@@ -125,6 +125,12 @@ manifest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 assert manifest["schema_version"] == 1
 assert manifest["version"] == sys.argv[2]
 assert [artifact["target"] for artifact in manifest["artifacts"]] == [sys.argv[3]]
+changes = {change["capability_id"]: change for change in manifest["changes"]}
+assert changes["search-tool-outputs"]["introduced_in"] == "0.8.0"
+assert changes["search-tool-outputs"]["audience"] == "all"
+assert changes["workbuddy"]["runtime"] == "workbuddy"
+assert changes["workbuddy"]["audience"] == "runtime"
+assert "introduced_in" in changes["agent-update-notices"]
 PY
 
 curl --fail --silent --show-error \
@@ -155,6 +161,43 @@ printf '%s\n' "$INSTALL_OUTPUT" | grep -q "installed trace-index $VERSION" ||
 [ "$("$WORK/bin/trace-index" --version)" = "trace-index $VERSION" ] ||
     fail "installed binary reported the wrong version"
 "$WORK/bin/trace-index" docs get how-to/install >/dev/null
+printf 'invalid config\n' > "$WORK/invalid-config.toml"
+"$WORK/bin/trace-index" --config "$WORK/invalid-config.toml" \
+    --db "$WORK/inventory.sqlite" schema capabilities > "$WORK/installed-capabilities.json"
+[ ! -e "$WORK/inventory.sqlite" ] || fail "offline capability discovery created an index"
+python3 - "$WORK/dist/manifest.json" "$WORK/installed-capabilities.json" <<'PY'
+import json
+import pathlib
+import sys
+
+manifest = json.loads(pathlib.Path(sys.argv[1]).read_bytes())
+installed = json.loads(pathlib.Path(sys.argv[2]).read_bytes())["data"]
+assert manifest["version"] == installed["version"]
+assert manifest["capabilities"] == installed["capabilities"]
+assert "search-tool-outputs" in installed["capabilities"]["templates"]
+assert "workbuddy" in installed["capabilities"]["runtimes"]
+PY
+
+python3 -B - "$WORK/server/releases/latest/download/manifest.json" "$REPO_ROOT/scripts/test-release-changes.py" <<'PY'
+import pathlib
+import runpy
+import sys
+
+tests = runpy.run_path(sys.argv[2])
+pathlib.Path(sys.argv[1]).write_bytes(tests["boundary_manifest"]())
+PY
+printf 'schema_version = 1\n' > "$WORK/update-config.toml"
+CI=0 TRACE_INDEX_NO_UPDATE_CHECK=0 TRACE_INDEX_UPDATE_CACHE="$WORK/agent-check.json" \
+    "$WORK/bin/trace-index" --config "$WORK/update-config.toml" update --check --cached \
+    --allow-http --base-url "$BASE_URL" | python3 -c '
+import json
+import sys
+
+data = json.load(sys.stdin)["data"]
+assert data["status"] == "matching_changes", data
+assert data["changes"][0]["capability_id"] == "summary-boundary"
+assert len(data["changes"][0]["summary"]) == 200
+'
 
 CHECKSUM="$WORK/server/releases/download/v$VERSION/trace-index-v$VERSION-$TARGET.tar.gz.sha256"
 printf '%064d  trace-index-v%s-%s.tar.gz\n' 0 "$VERSION" "$TARGET" > "$CHECKSUM"

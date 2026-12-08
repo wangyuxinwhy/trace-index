@@ -14,6 +14,7 @@
 //!   `CI`, and `config.toml` `update_check = false`, cache results for 24h,
 //!   and emit a 1-line stderr notice ONLY when stderr is an interactive TTY.
 
+pub(crate) mod agent;
 mod sha256;
 
 use std::cmp::Ordering;
@@ -90,11 +91,23 @@ pub(crate) struct UpdateOptions {
     pub(crate) allow_http: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct CachedUpdateCheck {
     checked_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     latest_version: Option<String>,
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    capabilities_checked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manifest: Option<agent::Manifest>,
+}
+
+impl CachedUpdateCheck {
+    fn matches_source(&self, base_url: &str) -> bool {
+        self.base_url == base_url || (self.base_url.is_empty() && base_url == DEFAULT_DIST_BASE_URL)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,15 +158,15 @@ pub(crate) fn maybe_check_cached_update(config_enabled: bool) -> Option<UpdateNo
         return None;
     }
     let now_ms = now_epoch_ms();
+    let base_url = resolve_base_url(None).ok()?;
     let cache_path = resolve_cache_path()?;
-    let cached = read_cache(&cache_path);
+    let cached = read_cache(&cache_path).filter(|entry| entry.matches_source(&base_url));
 
     let latest = match cached {
         Some(entry) if now_ms.saturating_sub(entry.checked_at_ms) < CACHE_TTL_MS => {
             entry.latest_version
         }
         previous => {
-            let base_url = resolve_base_url(None).ok()?;
             let allow_http = env_flag_truthy(ALLOW_HTTP_ENV);
             validate_base_url(&base_url, allow_http).ok()?;
             let fetched = fetch_latest_version(&base_url, allow_http, 1, 2).ok();
@@ -163,6 +176,9 @@ pub(crate) fn maybe_check_cached_update(config_enabled: bool) -> Option<UpdateNo
                 &CachedUpdateCheck {
                     checked_at_ms: now_ms,
                     latest_version: latest_version.clone(),
+                    base_url,
+                    capabilities_checked: false,
+                    manifest: None,
                 },
             );
             latest_version
@@ -216,7 +232,7 @@ pub(crate) fn run_update(
         normalize_release_version(raw)?
     } else {
         let latest = fetch_latest_version(&base_url, options.allow_http, 10, 30)?;
-        record_cached_version(&latest);
+        record_cached_version(&base_url, &latest);
         latest
     };
 
@@ -288,13 +304,16 @@ pub(crate) fn run_update(
     })
 }
 
-fn record_cached_version(version: &str) {
+fn record_cached_version(base_url: &str, version: &str) {
     if let Some(cache_path) = resolve_cache_path() {
         let _ = write_cache(
             &cache_path,
             &CachedUpdateCheck {
                 checked_at_ms: now_epoch_ms(),
                 latest_version: Some(version.to_owned()),
+                base_url: base_url.to_owned(),
+                capabilities_checked: false,
+                manifest: None,
             },
         );
     }
@@ -406,9 +425,9 @@ fn download_verify_and_replace(
     let archive_path = staging.path().join(&archive_name);
     let checksum_path = staging.path().join(format!("{archive_name}.sha256"));
 
-    curl_download(&archive_url, &archive_path, allow_http, 10, 120)
+    curl_download(&archive_url, &archive_path, allow_http, 10, 120, None)
         .with_context(|| format!("failed to download release archive {archive_url}"))?;
-    curl_download(&checksum_url, &checksum_path, allow_http, 10, 30)
+    curl_download(&checksum_url, &checksum_path, allow_http, 10, 30, None)
         .with_context(|| format!("failed to download checksum {checksum_url}"))?;
 
     let checksum_text =
@@ -584,7 +603,14 @@ fn fetch_latest_version(
     let url = format!("{base_url}/latest/download/latest");
     let dir = tempdir().context("failed to create temp dir for version check")?;
     let out = dir.path().join("latest");
-    curl_download(&url, &out, allow_http, connect_timeout_secs, max_time_secs)?;
+    curl_download(
+        &url,
+        &out,
+        allow_http,
+        connect_timeout_secs,
+        max_time_secs,
+        None,
+    )?;
     let raw = fs::read_to_string(&out).context("failed to read latest version response")?;
     normalize_release_version(&raw)
 }
@@ -595,12 +621,16 @@ fn curl_download(
     allow_http: bool,
     connect_timeout_secs: u64,
     max_time_secs: u64,
+    max_bytes: Option<u64>,
 ) -> Result<()> {
     let mut cmd = Command::new("curl");
     if allow_http {
         cmd.args(["--proto", "=http,https", "--proto-redir", "=http,https"]);
     } else {
         cmd.args(["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"]);
+    }
+    if let Some(max_bytes) = max_bytes {
+        cmd.args(["--max-filesize", &max_bytes.to_string()]);
     }
     let output = cmd
         .args([
@@ -784,7 +814,7 @@ fn read_cache(path: &Path) -> Option<CachedUpdateCheck> {
     serde_json::from_str(&raw).ok()
 }
 
-fn write_cache(path: &Path, entry: &CachedUpdateCheck) -> Result<()> {
+fn write_cache(path: &Path, entry: &impl Serialize) -> Result<()> {
     let parent = match path.parent() {
         Some(dir) if !dir.as_os_str().is_empty() => {
             fs::create_dir_all(dir)?;

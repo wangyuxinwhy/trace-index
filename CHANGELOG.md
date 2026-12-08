@@ -4,6 +4,13 @@ All notable public changes to Trace Index are documented here.
 
 ## [Unreleased]
 
+### Added
+
+- Add on-demand capability checks using the existing 24-hour update cache,
+  with installed and verified published support for explicit task requirements.
+- Export the compiled capability inventory through `schema capabilities` and
+  verify it against each native release artifact before recommending upgrades.
+
 ### Fixed
 
 - Project Antigravity CLI `loops.usage` by summing per-step `input_tokens` (uncached), `cache_read_tokens`, and `output_tokens` across `PLANNER_RESPONSE` steps and token-bearing `CHECKPOINT` steps, keeping `loops.usage` `NULL` when any model step in the Loop omits complete counts and preserving bit-exact incremental `O(tail)` append parity.

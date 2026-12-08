@@ -24,6 +24,13 @@
 - Keep historical experiments outside the bundled operational learning path.
 - Keep one English Agent-facing documentation contract. Do not add translated mirrors that duplicate the same operational knowledge. Generated regions must be refreshed through their declared generator rather than edited by hand.
 
+## Release capability declarations
+
+- Add a stable capability ID and a concise user benefit to `release/changes.json` for an important new workflow, a Runtime adapter, or a capability Agents may explicitly request. Routine fixes are covered by the changelog.
+- Use an ID emitted by the implementing binary's `schema capabilities`. Templates and Runtime keys come from their existing registries. Register other IDs with the implementing feature and verify the declaration against the compiled CLI.
+- Review the audience with the implementation. Use `all` for broadly useful releases, `runtime` for updates that matter to a known Runtime, and `on_request` for a capability that should surface only when named in a task.
+- Use canonical Runtime IDs for Runtime-scoped declarations. Keep capability IDs stable and leave their introduction version to release assembly. The explicit versions in the initial catalog backfill entries published before the catalog existed. Capability checks are on-demand; do not add startup checks or notice-delivery protocols to the Agent query workflow.
+
 ## Agent-facing generalization review
 
 - After materially changing Agent-visible Help, bundled documentation, examples, or Skills, and before freezing an experiment or committing the change, run an independent read-only review for evaluation contamination and overfitting.
