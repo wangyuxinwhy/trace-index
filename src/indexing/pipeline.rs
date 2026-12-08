@@ -413,7 +413,7 @@ fn persist_prepared_new_source(
                 SET adapter = ?2, file_size = ?3, modified_ns = ?4, indexed_bytes = ?5,
                     indexed_lines = ?6, indexed_fingerprint = ?7,
                     status = ?8, last_error = NULL, updated_at = CURRENT_TIMESTAMP,
-                    adapter_revision = ?9
+                    adapter_revision = ?9, projection_revision = ?10
               WHERE id = ?1",
             params![
                 source_id,
@@ -425,6 +425,7 @@ fn persist_prepared_new_source(
                 prepared.fingerprint,
                 source_status(prepared.incomplete_tail),
                 AdapterKind::DETECTION_REVISION,
+                prepared.adapter.projection_revision(),
             ],
         )
         .context("failed to update source state")?;

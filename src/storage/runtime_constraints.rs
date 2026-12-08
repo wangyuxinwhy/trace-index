@@ -58,6 +58,16 @@ fn needs_upgrade(connection: &Connection) -> Result<bool> {
     Ok(false)
 }
 
+fn table_columns(connection: &Connection, table: &str) -> Result<Vec<String>> {
+    let mut statement = connection.prepare(&format!(
+        "SELECT name FROM pragma_table_info('{table}') ORDER BY cid"
+    ))?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(columns)
+}
+
 fn declares_all_runtimes(table_sql: &str) -> bool {
     AdapterKind::ALL_NAMES
         .iter()
@@ -92,6 +102,8 @@ fn upgrade(connection: &mut Connection) -> Result<()> {
                 .query_map([table], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
+        let columns = table_columns(&transaction, table)?;
+        let column_list = columns.join(", ");
         let declaration = table_declaration(table)?;
         let temporary = format!("runtime_upgrade_{table}");
         transaction.execute_batch(&declaration.replacen(
@@ -99,7 +111,9 @@ fn upgrade(connection: &mut Connection) -> Result<()> {
             &format!("CREATE TABLE {temporary} ("),
             1,
         ))?;
-        transaction.execute_batch(&format!("INSERT INTO {temporary} SELECT * FROM {table};"))?;
+        transaction.execute_batch(&format!(
+            "INSERT INTO {temporary} ({column_list}) SELECT {column_list} FROM {table};"
+        ))?;
         let after_count: i64 =
             transaction.query_row(&format!("SELECT count(*) FROM {temporary}"), [], |row| {
                 row.get(0)

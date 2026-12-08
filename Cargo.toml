@@ -35,6 +35,7 @@ blake3 = "1.8.5"
 clap = { version = "4.6.2", features = ["derive"] }
 ctrlc = { version = "3.5.3", features = ["termination"] }
 notify = "9.0.0"
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 rusqlite = { version = "0.40.1", features = ["bundled", "functions", "hooks"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.151", features = ["raw_value"] }

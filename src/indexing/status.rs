@@ -7,6 +7,7 @@ use anyhow::{Result, bail};
 use rusqlite::types::ValueRef;
 
 use super::watch::inspect_watch_status;
+use crate::adapters::adapter::AdapterKind;
 use crate::domain::SEMANTIC_ROLES;
 use crate::interface::output::{ObservedRole, StatusReport};
 use crate::storage::db::{Store, display_database_path};
@@ -35,6 +36,8 @@ pub fn status(store: &Store, database_path: &Path) -> Result<StatusReport> {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?;
 
+    let stale_projection_sources = count_stale_projection_sources(&snapshot)?;
+
     let report = StatusReport {
         database: display_database_path(database_path),
         storage_format: store.storage_format()?,
@@ -43,12 +46,36 @@ pub fn status(store: &Store, database_path: &Path) -> Result<StatusReport> {
         source_bytes: u64::try_from(source_bytes)?,
         indexed_bytes: u64::try_from(indexed_bytes)?,
         incomplete_sources: usize::try_from(incomplete_sources)?,
+        stale_projection_sources,
         watch: inspect_watch_status(database_path),
         update: None,
         observed_roles: observed_roles(&snapshot)?,
     };
     snapshot.finish()?;
     Ok(report)
+}
+
+fn count_stale_projection_sources(connection: &rusqlite::Connection) -> Result<usize> {
+    let has_column = connection
+        .prepare(
+            "SELECT 1 FROM pragma_table_info('trace_sources') WHERE name='projection_revision'",
+        )?
+        .exists([])?;
+    let mut statement = if has_column {
+        connection.prepare("SELECT adapter, projection_revision FROM trace_sources")?
+    } else {
+        connection.prepare("SELECT adapter, 1 FROM trace_sources")?
+    };
+    let mut rows = statement.query([])?;
+    let mut stale = 0_usize;
+    while let Some(row) = rows.next()? {
+        let adapter: String = row.get(0)?;
+        let revision: u32 = row.get(1)?;
+        if revision != AdapterKind::projection_revision_for_name(&adapter) {
+            stale += 1;
+        }
+    }
+    Ok(stale)
 }
 
 /// Compact source-id to adapter-index lookup table for the tight `domain_items`

@@ -46,10 +46,11 @@ The first `trace-index --help` screen establishes the complete prerequisite mode
 | `query template run` | Render or execute one named SQL template with typed parameter binding |
 | `record` | Inspect, verify, or export physical JSONL records |
 | `record inspect` | Verify and inspect one display-safe source-backed Record representation |
-| `record verify` | Verify one Record against its original source bytes |
+| `record verify` | Verify one or more Records against their original source bytes |
 | `record export` | Write one byte-exact verified Record to a file |
 | `asset` | Extract inline media referenced by Records |
 | `asset extract` | Decode one inline asset and write it to a file |
+| `render` | Compile a traceshow Markdown report into a self-contained HTML file |
 | `update` | Check for updates or self-update the trace-index binary from published releases |
 
 <!-- /generated -->

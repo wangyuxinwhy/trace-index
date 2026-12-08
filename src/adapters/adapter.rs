@@ -30,6 +30,24 @@ impl AdapterKind {
     /// before the size/mtime fast path can reuse their Runtime classification.
     pub(crate) const DETECTION_REVISION: u32 = 1;
 
+    /// Per-Runtime projection revision. Bump for one Runtime when its domain
+    /// projection semantics expand so existing Sources of that Runtime
+    /// re-project automatically on the next sync without rescanning unrelated
+    /// Runtimes.
+    pub(crate) const fn projection_revision(self) -> u32 {
+        match self {
+            Self::Antigravity => 2,
+            Self::Codex | Self::Pi | Self::Claude | Self::Dsh | Self::Traex | Self::Workbuddy => 1,
+        }
+    }
+
+    pub(crate) fn projection_revision_for_name(name: &str) -> u32 {
+        match name {
+            "antigravity" => Self::Antigravity.projection_revision(),
+            _ => 1,
+        }
+    }
+
     /// Canonical list of Runtime names supported by this binary, used to keep
     /// storage CHECK constraints and metadata validation synchronized.
     pub(crate) const ALL_NAMES: &[&str] = &[

@@ -45,5 +45,10 @@
     "capability_id": "agent-update-notices",
     "audience": "all",
     "summary": "Discover published Trace Index capabilities relevant to an Agent's current work."
+  },
+  {
+    "capability_id": "render",
+    "audience": "all",
+    "summary": "Compile traceshow Markdown reports into self-contained, verified HTML with interactive evidence cards and provenance manifests."
   }
 ]

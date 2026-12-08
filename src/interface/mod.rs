@@ -8,5 +8,6 @@ pub(crate) mod docs;
 pub(crate) mod docs_generated;
 pub(crate) mod output;
 pub(crate) mod query;
+pub(crate) mod render;
 pub(crate) mod template;
 pub(crate) mod update;

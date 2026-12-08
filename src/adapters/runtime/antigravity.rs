@@ -1,12 +1,13 @@
 //! Local Antigravity CLI conversation transcript projection.
 
+use std::collections::VecDeque;
 use std::path::Path;
 
 use serde_json::Value;
 
 use crate::adapters::projection::{
     self, BoundedText, ItemDetail, ItemProjection, LoopProjection, RecordFacts, SessionProjection,
-    native_type,
+    ToolOutputFacts, native_type,
 };
 use crate::adapters::semantic::{self, basis};
 use crate::adapters::timestamp::parse_timestamp_ms;
@@ -93,6 +94,22 @@ fn timestamp(value: &Value) -> Option<i64> {
     string(value, "created_at").and_then(parse_timestamp_ms)
 }
 
+/// Maximum negative clock jitter tolerated when pairing a `MODEL/GENERIC`
+/// tool result with a preceding `PLANNER_RESPONSE` tool call.
+const MAX_PAIRING_CLOCK_SKEW_MS: i64 = 5_000;
+
+/// Pending tool call emitted by the most recent `PLANNER_RESPONSE` step.
+///
+/// Stored per raw `tool_calls` array slot (including unnamed entries with
+/// `call_id: None`) so positional pairing with subsequent `MODEL/GENERIC`
+/// steps never drifts when an entry omits `name`.
+#[derive(Debug, Clone)]
+struct PendingToolCall {
+    call_id: Option<String>,
+    tool_name: Option<String>,
+    called_at: Option<i64>,
+}
+
 #[derive(Debug)]
 pub(crate) struct AntigravityProjector {
     session: SessionProjection,
@@ -100,6 +117,7 @@ pub(crate) struct AntigravityProjector {
     /// The active Loop observed a model step whose accounting was absent, so
     /// its total is unknown rather than the sum of the remaining steps.
     usage_incomplete: bool,
+    pending_calls: VecDeque<PendingToolCall>,
 }
 
 /// Accounting observed in the appended tail before its first new `USER_INPUT`,
@@ -130,19 +148,26 @@ pub(crate) struct AntigravityTailDelta {
     pub(crate) leading_items: Vec<ItemProjection>,
     /// New Loops opened by `USER_INPUT` steps in the appended tail.
     pub(crate) new_loops: Vec<LoopProjection>,
+    /// True when the appended tail observed a `MODEL/GENERIC` step before any
+    /// `PLANNER_RESPONSE` in the tail, requiring a prefix replay to pair it
+    /// against its calling `PLANNER_RESPONSE`.
+    pub(crate) requires_prefix_replay: bool,
 }
 
 /// Tail-only Antigravity projector for append-only updates.
 ///
-/// Antigravity projection is strictly append-only (no cross-Loop mutations, no
-/// `call_id` pairing, and no dual-track UI pairing), so projecting only newly
-/// appended Records produces a delta that commits bit-identically to a full
-/// prefix replay.
+/// Antigravity projection is append-only for completed turns: when a tail
+/// starts at a turn boundary (no leading `MODEL/GENERIC` before the first
+/// `PLANNER_RESPONSE`), projecting only newly appended Records produces a delta
+/// that commits bit-identically to a full prefix replay. Mid-turn tails set
+/// `requires_prefix_replay` and fall back cleanly to transactional replay.
 #[derive(Debug)]
 pub(crate) struct AntigravityTailProjector {
     delta: AntigravityTailDelta,
     max_text_bytes: usize,
     usage_incomplete: bool,
+    pending_calls: VecDeque<PendingToolCall>,
+    seen_planner_in_tail: bool,
 }
 
 trait StepTarget {
@@ -151,6 +176,13 @@ trait StepTarget {
     fn push_item(&mut self, item: ItemProjection);
     /// `None` reports a model step whose accounting is absent.
     fn account(&mut self, sample: Option<Usage>);
+    fn clear_pending_calls(&mut self);
+    fn push_pending_call(&mut self, call: PendingToolCall);
+    fn pop_pending_call(&mut self) -> Option<PendingToolCall>;
+    fn note_planner_step(&mut self);
+    /// Returns `true` when a leading `GENERIC` step cannot be paired without
+    /// prefix state and the tail projector must fall back to full replay.
+    fn needs_prefix_for_generic(&mut self) -> bool;
 }
 
 fn accumulate(total: &mut Option<Usage>, incomplete: &mut bool, sample: Option<Usage>) {
@@ -190,6 +222,24 @@ impl StepTarget for AntigravityProjector {
             accumulate(&mut active.usage, &mut self.usage_incomplete, sample);
         }
     }
+
+    fn clear_pending_calls(&mut self) {
+        self.pending_calls.clear();
+    }
+
+    fn push_pending_call(&mut self, call: PendingToolCall) {
+        self.pending_calls.push_back(call);
+    }
+
+    fn pop_pending_call(&mut self) -> Option<PendingToolCall> {
+        self.pending_calls.pop_front()
+    }
+
+    fn note_planner_step(&mut self) {}
+
+    fn needs_prefix_for_generic(&mut self) -> bool {
+        false
+    }
 }
 
 impl StepTarget for AntigravityTailProjector {
@@ -227,6 +277,30 @@ impl StepTarget for AntigravityTailProjector {
             }
         };
     }
+
+    fn clear_pending_calls(&mut self) {
+        self.pending_calls.clear();
+    }
+
+    fn push_pending_call(&mut self, call: PendingToolCall) {
+        self.pending_calls.push_back(call);
+    }
+
+    fn pop_pending_call(&mut self) -> Option<PendingToolCall> {
+        self.pending_calls.pop_front()
+    }
+
+    fn note_planner_step(&mut self) {
+        self.seen_planner_in_tail = true;
+    }
+
+    fn needs_prefix_for_generic(&mut self) -> bool {
+        if !self.seen_planner_in_tail {
+            self.delta.requires_prefix_replay = true;
+            return true;
+        }
+        false
+    }
 }
 
 impl AntigravityTailProjector {
@@ -235,6 +309,8 @@ impl AntigravityTailProjector {
             delta: AntigravityTailDelta::default(),
             max_text_bytes,
             usage_incomplete: false,
+            pending_calls: VecDeque::new(),
+            seen_planner_in_tail: false,
         }
     }
 
@@ -271,6 +347,7 @@ impl AntigravityProjector {
             },
             max_text_bytes,
             usage_incomplete: false,
+            pending_calls: VecDeque::new(),
         }
     }
 
@@ -278,37 +355,16 @@ impl AntigravityProjector {
         self.session
     }
 
-    /// Returns true when an already-indexed prefix line provably cannot affect
-    /// Antigravity projection, avoiding full JSON DOM allocation on ignored
-    /// `GENERIC` steps during incremental append scans.
-    ///
-    /// `CHECKPOINT` steps are intentionally not skipped because they may carry
-    /// model token accounting that contributes to the active Loop's `usage`.
-    pub(crate) fn can_skip_prefix_record(&self, bytes: &[u8]) -> bool {
-        if !self.session.identity_confirmed {
-            return false;
-        }
-        // Antigravity writes top-level metadata (`step_index`, `source`,
-        // `type`, `status`, `created_at`) before any free-text payload keys.
-        // Inspect only the metadata prefix before the first payload key so we
-        // never scan multi-kilobyte `content` or `thinking` strings and cannot
-        // match text inside a payload value.
-        let head = &bytes[..bytes.len().min(256)];
-        let meta_end = earliest_subslice(
-            head,
-            &[
-                b"\"content\"",
-                b"\"thinking\"",
-                b"\"tool_calls\"",
-                b"\"error\"",
-                b"\"media\"",
-            ],
-        )
-        .unwrap_or(head.len());
-        let meta = &head[..meta_end];
-        !contains_subslice(meta, b"\\u")
-            && (contains_subslice(meta, b"\"type\":\"GENERIC\"")
-                || contains_subslice(meta, b"\"type\": \"GENERIC\""))
+    /// Antigravity projects `MODEL/GENERIC` steps as heuristic `tool.output`
+    /// items and `CHECKPOINT` steps for Loop accounting, so prefix records
+    /// cannot be skipped during full replay. Normal append-only updates bypass
+    /// prefix replay altogether via [`AntigravityTailProjector`].
+    #[allow(
+        clippy::unused_self,
+        reason = "matches the Adapter projector prefix-skip interface"
+    )]
+    pub(crate) fn can_skip_prefix_record(&self, _bytes: &[u8]) -> bool {
+        false
     }
 
     pub(crate) fn push(&mut self, seq: u64, value: &Value) {
@@ -332,6 +388,7 @@ fn project_step(target: &mut impl StepTarget, seq: u64, value: &Value, max_text_
     };
     match (string(value, "source"), string(value, "type")) {
         (Some("USER_EXPLICIT"), Some("USER_INPUT")) => {
+            target.clear_pending_calls();
             // The persisted log gives an explicit input but omits the
             // outer execution id and terminal event. Partition on input
             // for navigation, marking the request classification heuristic.
@@ -346,6 +403,7 @@ fn project_step(target: &mut impl StepTarget, seq: u64, value: &Value, max_text_
             });
         }
         (Some("MODEL"), Some("PLANNER_RESPONSE")) => project_planner_response(target, &step),
+        (Some("MODEL"), Some("GENERIC")) => project_generic_tool_output(target, &step),
         (Some("SYSTEM" | "SYSTEM_SDK"), Some("SYSTEM_MESSAGE"))
             if string(value, "content").is_some() =>
         {
@@ -363,8 +421,7 @@ fn project_step(target: &mut impl StepTarget, seq: u64, value: &Value, max_text_
         (Some("SYSTEM"), Some("CHECKPOINT")) if has_any_usage_field(value) => {
             target.account(step_usage(value));
         }
-        // Generic display rows and token-free checkpoints have no reliable call
-        // identity or explicit readable-summary contract in this Source.
+        // Token-free checkpoints and non-model display rows remain physical Records.
         _ => {}
     }
 }
@@ -388,6 +445,8 @@ fn step_usage(value: &Value) -> Option<Usage> {
 }
 
 fn project_planner_response(target: &mut impl StepTarget, step: &Step<'_>) {
+    target.note_planner_step();
+    target.clear_pending_calls();
     target.account(step_usage(step.value));
     if let Some(model) = string(step.value, "model") {
         target.set_active_loop_model(Model {
@@ -411,12 +470,99 @@ fn project_planner_response(target: &mut impl StepTarget, step: &Step<'_>) {
             .push_item(step.message(semantic::AGENT_COMMENTARY, basis::PHASE_FALLBACK_COMMENTARY));
     }
     if let Some(calls) = step.value.get("tool_calls").and_then(Value::as_array) {
+        let called_at = timestamp(step.value);
         for (position, call) in calls.iter().enumerate() {
             if let Some(name) = string(call, "name") {
+                target.push_pending_call(PendingToolCall {
+                    call_id: Some(format!("{}:{position}", step.seq)),
+                    tool_name: Some(name.to_owned()),
+                    called_at,
+                });
                 target.push_item(step.tool_call(position, call, name));
+            } else {
+                // Preserve raw array slot alignment even when an entry omits `name`.
+                target.push_pending_call(PendingToolCall {
+                    call_id: None,
+                    tool_name: None,
+                    called_at,
+                });
             }
         }
     }
+}
+
+/// Projects an Antigravity `MODEL/GENERIC` step as a heuristic `tool.output`
+/// Item, pairing positionally against pending `PLANNER_RESPONSE.tool_calls`
+/// when timestamps remain monotonic.
+fn project_generic_tool_output(target: &mut impl StepTarget, step: &Step<'_>) {
+    if target.needs_prefix_for_generic() {
+        return;
+    }
+    let output_ts = timestamp(step.value);
+    let paired = target
+        .pop_pending_call()
+        .filter(|pending| match (pending.called_at, output_ts) {
+            (Some(called_at), Some(result_ts)) => {
+                result_ts.saturating_add(MAX_PAIRING_CLOCK_SKEW_MS) >= called_at
+            }
+            _ => true,
+        });
+    let call_id = paired
+        .as_ref()
+        .and_then(|pending| pending.call_id.clone())
+        .unwrap_or_default();
+    let tool_name = paired
+        .as_ref()
+        .and_then(|pending| pending.tool_name.as_deref());
+    let content = string(step.value, "content");
+    let status = string(step.value, "status");
+    let exit_code = if tool_name == Some("run_command") {
+        content.and_then(parse_run_command_exit_code)
+    } else {
+        None
+    };
+    let nonzero_exit = if status == Some("ERROR") || exit_code.is_some_and(|code| code != 0) {
+        Some(true)
+    } else if exit_code == Some(0) && status == Some("DONE") {
+        Some(false)
+    } else {
+        None
+    };
+    let truncated = content
+        .is_some_and(|text| text.contains("The tool's output was truncated due to being too long."))
+        .then_some(true);
+    let output = step.blob("content").or_else(|| step.blob("error"));
+    let mut item = step.item(
+        semantic::TOOL_OUTPUT,
+        basis::NO_MARKER,
+        None,
+        ItemDetail::ToolOutput {
+            call_id,
+            output,
+            facts: ToolOutputFacts {
+                exit_code,
+                nonzero_exit,
+                duration_ms: None,
+                output_tokens: None,
+                truncated,
+            },
+        },
+    );
+    item.searchable = false;
+    target.push_item(item);
+}
+
+fn parse_run_command_exit_code(content: &str) -> Option<i64> {
+    for line in content.lines().take(12) {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Command exited with code ")
+            && let Some(digits) = rest.strip_suffix('.')
+            && let Ok(code) = digits.parse::<i64>()
+        {
+            return Some(code);
+        }
+    }
+    None
 }
 
 struct Step<'a> {
@@ -498,23 +644,6 @@ impl Step<'_> {
             },
         )
     }
-}
-
-fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
-}
-
-fn earliest_subslice(haystack: &[u8], needles: &[&[u8]]) -> Option<usize> {
-    needles
-        .iter()
-        .filter_map(|needle| {
-            haystack
-                .windows(needle.len())
-                .position(|window| window == *needle)
-        })
-        .min()
 }
 
 #[cfg(test)]
@@ -676,16 +805,91 @@ mod tests {
     }
 
     #[test]
-    fn prefix_skip_skips_generic_but_never_skips_checkpoint() {
+    fn projects_generic_steps_as_heuristic_tool_outputs_with_raw_slot_alignment() {
         let mut projector = AntigravityProjector::new("session-1".to_owned(), 4096);
         projector.push(
             0,
-            &step(0, "USER_EXPLICIT", "USER_INPUT", &json!({"content": "hi"})),
+            &step(0, "USER_EXPLICIT", "USER_INPUT", &json!({"content": "run"})),
         );
-        let generic = br#"{"step_index":1,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-02T12:00:01Z","content":"ok"}"#;
-        let checkpoint = br#"{"step_index":2,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-12-02T12:00:02Z","input_tokens":10,"cache_read_tokens":20,"output_tokens":5}"#;
-        assert!(projector.can_skip_prefix_record(generic));
-        assert!(!projector.can_skip_prefix_record(checkpoint));
+        projector.push(
+            1,
+            &step(
+                1,
+                "MODEL",
+                "PLANNER_RESPONSE",
+                &json!({
+                    "tool_calls": [
+                        {"args": {"ignored": true}},
+                        {"name": "run_command", "args": {"CommandLine": "echo hi"}}
+                    ]
+                }),
+            ),
+        );
+        projector.push(
+            2,
+            &step(
+                2,
+                "MODEL",
+                "GENERIC",
+                &json!({"content": "result for unnamed slot 0"}),
+            ),
+        );
+        projector.push(
+            3,
+            &step(
+                3,
+                "MODEL",
+                "GENERIC",
+                &json!({
+                    "content": "Created At: 2026-12-02T12:00:00Z\nCommand exited with code 0.\n\nCommand output:\nhi"
+                }),
+            ),
+        );
+        projector.push(
+            4,
+            &step(
+                4,
+                "MODEL",
+                "GENERIC",
+                &json!({"status": "RUNNING", "content": "background task update"}),
+            ),
+        );
+
+        assert!(!projector.can_skip_prefix_record(b"{\"type\":\"GENERIC\"}"));
+        let session = projector.finish();
+        let items = &session.loops[0].items;
+        // 0: human.request, 1: tool_call(slot 1), 2: tool.output(slot 0, unpaired),
+        // 3: tool.output(slot 1, paired), 4: tool.output(extra, unpaired RUNNING)
+        assert_eq!(items.len(), 5);
+        assert!(matches!(
+            &items[2].detail,
+            crate::adapters::projection::ItemDetail::ToolOutput { call_id, .. } if call_id.is_empty()
+        ));
+        assert!(matches!(
+            &items[3].detail,
+            crate::adapters::projection::ItemDetail::ToolOutput { call_id, facts, .. }
+                if call_id == "1:1" && facts.exit_code == Some(0) && facts.nonzero_exit == Some(false)
+        ));
+        assert!(matches!(
+            &items[4].detail,
+            crate::adapters::projection::ItemDetail::ToolOutput { call_id, facts, .. }
+                if call_id.is_empty() && facts.nonzero_exit.is_none()
+        ));
+    }
+
+    #[test]
+    fn tail_projector_requests_prefix_replay_for_leading_generic() {
+        let mut tail = AntigravityTailProjector::new(4096);
+        tail.push(
+            5,
+            &step(
+                5,
+                "MODEL",
+                "GENERIC",
+                &json!({"content": "mid-turn output"}),
+            ),
+        );
+        assert!(tail.finish().requires_prefix_replay);
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! Explicit raw Record inspection and Asset extraction commands.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -9,10 +10,10 @@ use base64::Engine as _;
 use rusqlite::params;
 use serde_json::{Value, json};
 
-use super::source::read_at;
+use super::source::{is_compressed, read_at};
 use crate::interface::output::{
-    AssetDescriptor, AssetExtractReport, Record, RecordExportReport, RecordParse, RecordResponse,
-    RecordSource, RecordVerification,
+    AssetDescriptor, AssetExtractReport, Record, RecordBatchVerification, RecordExportReport,
+    RecordParse, RecordResponse, RecordSource, RecordVerification,
 };
 use crate::storage::db::Store;
 
@@ -114,6 +115,191 @@ pub fn verify_record(store: &Store, record_id: i64) -> Result<RecordVerification
     verify_loaded_record(&record, None)
 }
 
+/// Verifies a batch of Records against their original source byte ranges,
+/// reusing open file handles across Records from the same uncompressed Source.
+///
+/// # Errors
+///
+/// Returns an error when any requested Record is unknown or a source fails to
+/// read for an I/O reason other than missing/short file.
+pub fn verify_records_batch(store: &Store, record_ids: &[i64]) -> Result<RecordBatchVerification> {
+    let mut verifier = RecordBatchVerifier::new();
+    let mut results = Vec::with_capacity(record_ids.len());
+    let mut ok_count = 0_usize;
+    let mut failed = 0_usize;
+    for &record_id in record_ids {
+        let record = load_record(store, record_id)?;
+        let report = verifier.verify(&record, None)?;
+        if report.status == "verified" {
+            ok_count += 1;
+        } else {
+            failed += 1;
+        }
+        results.push(report);
+    }
+    Ok(RecordBatchVerification {
+        total: results.len(),
+        verified: ok_count,
+        failed,
+        results,
+    })
+}
+
+/// Verifies every indexed Record in the database against its original source
+/// byte range.
+///
+/// # Errors
+///
+/// Returns an error if querying Records fails or a source fails to read for an
+/// I/O reason other than missing/short file.
+pub fn verify_all_records(store: &Store) -> Result<RecordBatchVerification> {
+    let mut statement = store.connection().prepare(
+        "SELECT r.id, s.adapter, s.path, r.seq, r.byte_offset,
+                r.byte_length, r.raw_hash, r.parse_status, r.parse_error, r.oversized
+           FROM trace_records r
+           JOIN trace_sources s ON s.id = r.source_id
+          ORDER BY r.source_id, r.seq",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut verifier = RecordBatchVerifier::new();
+    let mut results = Vec::new();
+    let mut ok_count = 0_usize;
+    let mut failed = 0_usize;
+    while let Some(row) = rows.next()? {
+        let record = record_from_row(row)?;
+        let report = verifier.verify(&record, None)?;
+        if report.status == "verified" {
+            ok_count += 1;
+        } else {
+            failed += 1;
+        }
+        results.push(report);
+    }
+    Ok(RecordBatchVerification {
+        total: results.len(),
+        verified: ok_count,
+        failed,
+        results,
+    })
+}
+
+/// File-handle-caching physical Record verifier shared by batch `record verify`
+/// and `trace-index render`.
+pub(crate) struct RecordBatchVerifier {
+    open_files: HashMap<String, Option<File>>,
+}
+
+impl RecordBatchVerifier {
+    pub(crate) fn new() -> Self {
+        Self {
+            open_files: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn verify(
+        &mut self,
+        record: &Record,
+        capture: Option<&mut Vec<u8>>,
+    ) -> Result<RecordVerification> {
+        let path = Path::new(&record.source.uri);
+        if is_compressed(path) {
+            return verify_loaded_record(record, capture);
+        }
+        if !self.open_files.contains_key(&record.source.uri) {
+            let entry = match File::open(path) {
+                Ok(file) => Some(file),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("failed to open {}", record.source.uri));
+                }
+            };
+            self.open_files.insert(record.source.uri.clone(), entry);
+        }
+        let Some(file) = self
+            .open_files
+            .get_mut(&record.source.uri)
+            .and_then(Option::as_mut)
+        else {
+            return Ok(unavailable_record(record, "source_missing"));
+        };
+        let context = || {
+            format!(
+                "failed to read Record {} from {}",
+                record.id, record.source.uri
+            )
+        };
+        let file_len = file.metadata().with_context(context)?.len();
+        if record.byte_offset > file_len {
+            return Ok(unavailable_record(record, "source_short"));
+        }
+        file.seek(SeekFrom::Start(record.byte_offset))
+            .with_context(context)?;
+        verify_from_reader(record, file, capture)
+    }
+}
+
+/// Decoded inline image extracted from a physical Record JSON payload.
+#[derive(Debug, Clone)]
+pub(crate) struct InlineImage {
+    pub(crate) media_type: String,
+    pub(crate) data_uri: String,
+}
+
+/// Extracts bounded inline base64 images from a parsed Record JSON value.
+///
+/// Recognizes standard `data:image/...;base64,...` strings and Antigravity
+/// `media` objects (`{mime_type, data}`).
+pub(crate) fn extract_inline_images(value: &Value, max_asset_bytes: usize) -> Vec<InlineImage> {
+    let mut images = Vec::new();
+    collect_inline_images(value, max_asset_bytes, &mut images);
+    images
+}
+
+fn collect_inline_images(value: &Value, max_asset_bytes: usize, out: &mut Vec<InlineImage>) {
+    match value {
+        Value::String(text) => {
+            if let Some(data) = parse_data_uri(text)
+                && data.media_type.starts_with("image/")
+            {
+                let estimated = data.encoded.len().saturating_add(3) / 4 * 3;
+                if estimated <= max_asset_bytes {
+                    out.push(InlineImage {
+                        media_type: data.media_type.to_owned(),
+                        data_uri: format!("data:{};base64,{}", data.media_type, data.encoded),
+                    });
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_inline_images(item, max_asset_bytes, out);
+            }
+        }
+        Value::Object(map) => {
+            if let (Some(Value::String(mime)), Some(Value::String(data))) =
+                (map.get("mime_type"), map.get("data"))
+                && mime.starts_with("image/")
+                && !data.is_empty()
+            {
+                let encoded = parse_data_uri(data).map_or(data.as_str(), |parsed| parsed.encoded);
+                let estimated = encoded.len().saturating_add(3) / 4 * 3;
+                if estimated <= max_asset_bytes {
+                    out.push(InlineImage {
+                        media_type: mime.clone(),
+                        data_uri: format!("data:{mime};base64,{encoded}"),
+                    });
+                }
+                return;
+            }
+            for child in map.values() {
+                collect_inline_images(child, max_asset_bytes, out);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
 /// Writes one verified, byte-exact Record to a local file.
 ///
 /// # Errors
@@ -201,26 +387,28 @@ fn load_record(store: &Store, record_id: i64) -> Result<Record> {
           WHERE r.id = ?1",
     )?;
     statement
-        .query_row(params![record_id], |row| {
-            let parse_status: String = row.get(7)?;
-            Ok(Record {
-                id: row.get(0)?,
-                source: RecordSource {
-                    adapter: row.get(1)?,
-                    uri: row.get(2)?,
-                },
-                seq: sql_u64(row.get(3)?, 3)?,
-                byte_offset: sql_u64(row.get(4)?, 4)?,
-                byte_length: sql_u64(row.get(5)?, 5)?,
-                raw_hash: row.get(6)?,
-                parse: RecordParse {
-                    status: parse_status,
-                    error: row.get(8)?,
-                },
-                oversized: row.get::<_, i64>(9)? != 0,
-            })
-        })
+        .query_row(params![record_id], record_from_row)
         .with_context(|| format!("unknown record {record_id:?}"))
+}
+
+fn record_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Record> {
+    let parse_status: String = row.get(7)?;
+    Ok(Record {
+        id: row.get(0)?,
+        source: RecordSource {
+            adapter: row.get(1)?,
+            uri: row.get(2)?,
+        },
+        seq: sql_u64(row.get(3)?, 3)?,
+        byte_offset: sql_u64(row.get(4)?, 4)?,
+        byte_length: sql_u64(row.get(5)?, 5)?,
+        raw_hash: row.get(6)?,
+        parse: RecordParse {
+            status: parse_status,
+            error: row.get(8)?,
+        },
+        oversized: row.get::<_, i64>(9)? != 0,
+    })
 }
 
 fn sql_u64(value: i64, column: usize) -> rusqlite::Result<u64> {
@@ -252,10 +440,24 @@ fn verify_loaded_record(
             record.id, record.source.uri
         )
     };
-    let Some(reader) =
+    let Some(mut reader) =
         read_at(file, Path::new(&record.source.uri), record.byte_offset).with_context(context)?
     else {
         return Ok(unavailable_record(record, "source_short"));
+    };
+    verify_from_reader(record, &mut reader, capture)
+}
+
+fn verify_from_reader(
+    record: &Record,
+    reader: &mut impl Read,
+    capture: Option<&mut Vec<u8>>,
+) -> Result<RecordVerification> {
+    let context = || {
+        format!(
+            "failed to read Record {} from {}",
+            record.id, record.source.uri
+        )
     };
     let mut limited = reader.take(record.byte_length);
     let (actual_bytes, hash) = if let Some(capture) = capture {

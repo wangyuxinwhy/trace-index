@@ -59,6 +59,7 @@ pub(crate) struct SourceState {
     pub id: i64,
     pub adapter: String,
     pub adapter_revision: u32,
+    pub projection_revision: u32,
     pub file_size: u64,
     pub modified_ns: i64,
     pub indexed_bytes: u64,
@@ -227,7 +228,8 @@ impl Store {
             .connection
             .prepare_cached(
                 "SELECT path, id, adapter, file_size, modified_ns, indexed_bytes, indexed_lines,
-                        indexed_fingerprint, status = 'complete', adapter_revision
+                        indexed_fingerprint, status = 'complete', adapter_revision,
+                        projection_revision
                    FROM trace_sources",
             )
             .context("failed to prepare bulk source state query")?;
@@ -239,6 +241,7 @@ impl Store {
                         id: row.get(1)?,
                         adapter: row.get(2)?,
                         adapter_revision: row.get(9)?,
+                        projection_revision: row.get(10)?,
                         file_size: from_sql_u64(row.get(3)?)?,
                         modified_ns: row.get(4)?,
                         indexed_bytes: from_sql_u64(row.get(5)?)?,
@@ -389,6 +392,7 @@ impl Store {
         if version == STORAGE_FORMAT {
             let validated_version = self.validate_schema()?;
             self.ensure_adapter_revision_column()?;
+            self.ensure_projection_revision_column()?;
             super::runtime_constraints::ensure_current_runtimes(&mut self.connection)?;
             // A cold build defers query-only indexes. If the process is killed,
             // the next write-mode open restores them before synchronization.
@@ -446,6 +450,32 @@ impl Store {
         transaction
             .commit()
             .context("failed to upgrade Adapter detection checkpoints")
+    }
+
+    /// Add per-Adapter projection revision bookkeeping so upgrading one
+    /// Runtime's projection semantics re-projects only that Runtime's Sources.
+    fn ensure_projection_revision_column(&mut self) -> Result<()> {
+        let has_column = |connection: &Connection| -> Result<bool> {
+            Ok(connection
+                .prepare(
+                    "SELECT 1 FROM pragma_table_info('trace_sources') WHERE name='projection_revision'",
+                )?
+                .exists([])?)
+        };
+        if has_column(&self.connection)? {
+            return Ok(());
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !has_column(&transaction)? {
+            transaction.execute_batch(
+                "ALTER TABLE trace_sources ADD COLUMN projection_revision INTEGER NOT NULL DEFAULT 1",
+            )?;
+        }
+        transaction
+            .commit()
+            .context("failed to upgrade Adapter projection checkpoints")
     }
 
     pub(crate) fn storage_format(&self) -> Result<u32> {
@@ -630,7 +660,8 @@ pub(crate) fn source_state(connection: &Connection, path: &str) -> Result<Option
     connection
         .prepare_cached(
             "SELECT id, adapter, file_size, modified_ns, indexed_bytes, indexed_lines,
-                    indexed_fingerprint, status = 'complete', adapter_revision
+                    indexed_fingerprint, status = 'complete', adapter_revision,
+                    projection_revision
                FROM trace_sources
               WHERE path = ?1",
         )
@@ -640,6 +671,7 @@ pub(crate) fn source_state(connection: &Connection, path: &str) -> Result<Option
                 id: row.get(0)?,
                 adapter: row.get(1)?,
                 adapter_revision: row.get(8)?,
+                projection_revision: row.get(9)?,
                 file_size: from_sql_u64(row.get(2)?)?,
                 modified_ns: row.get(3)?,
                 indexed_bytes: from_sql_u64(row.get(4)?)?,

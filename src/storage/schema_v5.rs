@@ -35,6 +35,7 @@ CREATE TABLE trace_sources (
     last_error          TEXT,
     updated_at          TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP,
     adapter_revision    INTEGER NOT NULL DEFAULT 0,
+    projection_revision INTEGER NOT NULL DEFAULT 1,
     CHECK (adapter IN ('codex', 'claude', 'pi', 'antigravity', 'dsh', 'traex', 'workbuddy'))
 );
 
