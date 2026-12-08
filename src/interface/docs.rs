@@ -118,6 +118,13 @@ const TOPICS: &[Topic] = &[
         include_str!("../../docs/how-to/inspect-and-export.md"),
     ),
     topic(
+        "how-to/render-report",
+        "how-to",
+        "Render Interactive Reports",
+        "Compile traceshow Markdown reports into self-contained HTML backed by verified indexed evidence.",
+        include_str!("../../docs/how-to/render-report.md"),
+    ),
+    topic(
         "reference/cli",
         "reference",
         "CLI Reference",
@@ -521,7 +528,7 @@ mod tests {
 
     #[test]
     fn lists_gets_and_searches_bundled_topics() {
-        assert_eq!(list().returned, 18);
+        assert_eq!(list().returned, 19);
         assert!(
             get("how-to/install")
                 .expect("install docs")

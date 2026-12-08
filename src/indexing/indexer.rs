@@ -123,6 +123,7 @@ fn index_paths_internal(
         indexed_files: 0,
         unchanged_files: 0,
         rebuilt_files: 0,
+        reprojected_files: 0,
         indexed_records: 0,
         indexed_items: 0,
         malformed_records: 0,
@@ -239,6 +240,10 @@ pub(super) fn record_source_outcome(
         "rebuilt" => {
             sink.report.indexed_files += 1;
             sink.report.rebuilt_files += 1;
+        }
+        "reprojected" => {
+            sink.report.indexed_files += 1;
+            sink.report.reprojected_files += 1;
         }
         _ => sink.report.indexed_files += 1,
     }
@@ -475,14 +480,19 @@ fn plan_source_update(
         .into());
     }
     let replaced_transcript = antigravity_replacement(transaction, opened.adapter, canonical)?;
+    let stale_projection = state.as_ref().is_some_and(|existing| {
+        existing.projection_revision != opened.adapter.projection_revision()
+    });
     if let Some(existing) = state.as_ref()
         && !reset
+        && !stale_projection
         && replaced_transcript.is_none()
         && opened.indexed_limit == existing.indexed_bytes
     {
         update_unchanged_source_locator(
             transaction,
             existing.id,
+            opened.adapter,
             path_string,
             discovered.file_size,
             discovered.modified_ns,
@@ -499,15 +509,17 @@ fn plan_source_update(
         (Some(existing), false) => existing.indexed_lines,
         _ => 0,
     };
-    let action = match (&state, reset, resume_line) {
-        (Some(_), true, _) => "rebuilt",
-        (None, _, _) | (Some(_), false, 0) => "indexed",
-        (Some(_), false, _) => "appended",
+    let action = match (&state, reset, stale_projection, resume_line) {
+        (Some(_), true, _, _) => "rebuilt",
+        (Some(_), false, true, _) => "reprojected",
+        (None, _, _, _) | (Some(_), false, false, 0) => "indexed",
+        (Some(_), false, false, _) => "appended",
     }
     .to_owned();
     let has_existing_state = state.is_some();
     let source_id = ensure_source_row(transaction, state.as_ref(), opened.adapter, path_string)?;
-    let incremental_projection = !reset && has_existing_state && replaced_transcript.is_none();
+    let incremental_projection =
+        !reset && !stale_projection && has_existing_state && replaced_transcript.is_none();
     Ok(SourceUpdatePlan::Update(SourceUpdate {
         source_id,
         has_existing_state,
@@ -547,6 +559,8 @@ pub(super) fn index_source(
     if let Some(existing) = existing_before
         && !options.rebuild
         && existing.adapter_revision == AdapterKind::DETECTION_REVISION
+        && existing.projection_revision
+            == AdapterKind::projection_revision_for_name(&existing.adapter)
         && existing.file_size == file_size
         && existing.complete
         && existing.modified_ns == file_modified_ns
@@ -572,6 +586,7 @@ pub(super) fn index_source(
     if !options.rebuild
         && let Some(existing) = existing_before
         && existing.adapter == opened.adapter.name()
+        && existing.projection_revision == opened.adapter.projection_revision()
         && existing.indexed_bytes > 0
         && existing.indexed_bytes <= opened.indexed_limit
         && let Some(result) = try_index_append_only_source(
@@ -721,6 +736,7 @@ fn source_state_matches_snapshot(current: Option<&SourceState>, expected: &Sourc
         state.id == expected.id
             && state.adapter == expected.adapter
             && state.adapter_revision == expected.adapter_revision
+            && state.projection_revision == expected.projection_revision
             && state.indexed_bytes == expected.indexed_bytes
             && state.indexed_lines == expected.indexed_lines
             && state.indexed_fingerprint == expected.indexed_fingerprint
@@ -825,6 +841,7 @@ fn try_update_unchanged_tail(
     update_unchanged_source_locator(
         &transaction,
         existing.id,
+        opened.adapter,
         path_string,
         discovered.file_size,
         discovered.modified_ns,
@@ -984,10 +1001,15 @@ fn scan_antigravity_tail_off_lock(
         return Ok(None);
     }
 
+    let delta = projector.finish();
+    if delta.requires_prefix_replay {
+        return Ok(None);
+    }
+
     let fingerprint = full_hasher.finalize().to_hex().to_string();
     Ok(Some(Box::new(PreparedAntigravityTail {
         session_uuid,
-        delta: projector.finish(),
+        delta,
         new_records,
         fingerprint,
         line_count: seq,
@@ -1593,6 +1615,7 @@ fn scan_and_project_source(ctx: &mut ScanContext<'_, '_, '_>) -> Result<ScannedS
 fn update_unchanged_source_locator(
     transaction: &Transaction<'_>,
     source_id: i64,
+    adapter: AdapterKind,
     path_string: &str,
     file_size: u64,
     file_modified_ns: i64,
@@ -1603,7 +1626,8 @@ fn update_unchanged_source_locator(
     transaction.execute(
         "UPDATE trace_sources
             SET path = ?2, file_size = ?3, modified_ns = ?4, status = ?5,
-                last_error = NULL, updated_at = CURRENT_TIMESTAMP, adapter_revision = ?6
+                last_error = NULL, updated_at = CURRENT_TIMESTAMP,
+                adapter_revision = ?6, projection_revision = ?7
           WHERE id = ?1",
         params![
             source_id,
@@ -1612,6 +1636,7 @@ fn update_unchanged_source_locator(
             file_modified_ns,
             source_status(incomplete_tail),
             AdapterKind::DETECTION_REVISION,
+            adapter.projection_revision(),
         ],
     )?;
     Ok(())
@@ -1638,7 +1663,7 @@ fn finalize_source_row(
                 SET adapter = ?2, file_size = ?3, modified_ns = ?4, indexed_bytes = ?5,
                     indexed_lines = ?6, indexed_fingerprint = ?7,
                     status = ?8, last_error = NULL, updated_at = CURRENT_TIMESTAMP,
-                    adapter_revision = ?9
+                    adapter_revision = ?9, projection_revision = ?10
               WHERE id = ?1",
             params![
                 source_id,
@@ -1650,6 +1675,7 @@ fn finalize_source_row(
                 fingerprint,
                 source_status(incomplete_tail),
                 AdapterKind::DETECTION_REVISION,
+                adapter.projection_revision(),
             ],
         )
         .context("failed to update source state")?;

@@ -17,6 +17,8 @@ Process and stream behavior:
 - A command-shape or Clap argument error exits 2 and writes usage to stderr.
 - A runtime error normally exits 1, writes a diagnostic to stderr, and leaves stdout empty.
 - `config check` returns its complete read-only findings on stdout (including configured roots, database path ancestry, existing database Storage Format compatibility, metadata store, and user SQL templates). Error issues make `valid=false` and exit 1; Warning-only reports exit 0 even when `configured_sync_ready=false` because positional `index sync PATHS...` remains valid.
+- `render --check` returns its complete parse and database-reference diagnostics on stdout (`valid`, `errors`, `warnings`) without reading physical trace files or writing HTML; error findings set `valid=false` and exit 1.
+- `render -o -` (and `render --from-session <ID> -o -`) writes the rendered HTML or scaffold Markdown directly to stdout and writes the compact JSON summary envelope to stderr.
 - `index sync` returns the complete synchronization report on stdout and exits 1 when some Sources fail to read, decode, or index, so callers can inspect both the successful and failed Source results.
 
 `index sync` emits progress on stderr (`--progress auto|human|ndjson|off`), and `index watch run` emits NDJSON lifecycle events on stderr while returning a final JSON summary on stdout at shutdown. Neither writes diagnostics into the stdout JSON envelope.
@@ -42,7 +44,7 @@ Public values preserve their declared representation. `records.content_range`, n
 
 Large Record values and inline media appear as structured references. An Asset reference is `<record-id>#<json-pointer>`, where the Record id is `records.record_id`. Byte-exact Record bytes and decoded Assets are written only by explicit export or extraction commands. Those commands refuse to overwrite an existing destination unless `--force` is supplied.
 
-`record verify` reports `verified`, `source_missing`, `source_short`, or `hash_mismatch` in its result. A verification finding is returned as data: a missing or changed Source does not erase already indexed facts. Read or decompression failures are command errors. Export and Asset access still require the underlying Record bytes to be present and match their indexed fingerprint.
+`record verify <ID>` reports `verified`, `source_missing`, `source_short`, or `hash_mismatch` in its result; passing multiple IDs or `--all` returns a batch summary (`total`, `verified`, `failed`, `results`) sharing the same verifier. A verification finding is returned as data: a missing or changed Source does not erase already indexed facts. Read or decompression failures are command errors. Export, Asset access, and `render` destination files refuse to overwrite an existing file unless `--force` is supplied.
 
 ## Synchronization reports
 

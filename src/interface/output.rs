@@ -42,7 +42,7 @@ pub struct RecordResponse {
     pub representation_bytes: usize,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RecordVerification {
     pub record_id: i64,
     pub status: String,
@@ -51,6 +51,14 @@ pub struct RecordVerification {
     pub actual_hash: Option<String>,
     pub expected_bytes: u64,
     pub actual_bytes: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecordBatchVerification {
+    pub total: usize,
+    pub verified: usize,
+    pub failed: usize,
+    pub results: Vec<RecordVerification>,
 }
 
 #[derive(Debug, Serialize)]
@@ -88,6 +96,8 @@ pub struct IndexReport {
     pub indexed_files: usize,
     pub unchanged_files: usize,
     pub rebuilt_files: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub reprojected_files: usize,
     pub indexed_records: u64,
     pub indexed_items: u64,
     pub malformed_records: u64,
@@ -169,7 +179,7 @@ pub struct ResponseEnvelope<T: Serialize> {
     pub data: T,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SqlQueryReport {
     pub complete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -232,6 +242,8 @@ pub struct StatusReport {
     pub source_bytes: u64,
     pub indexed_bytes: u64,
     pub incomplete_sources: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub stale_projection_sources: usize,
     /// Live event-watcher and user-level OS service status for this database.
     pub watch: WatchStatus,
     /// Optional cached update availability notice (omitted when up to date or disabled).
@@ -254,4 +266,12 @@ pub struct ObservedRole {
     /// it declares support this index does not show.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T"
+)]
+const fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }

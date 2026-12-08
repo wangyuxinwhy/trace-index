@@ -19,6 +19,7 @@ pub(crate) const ROOT_AFTER_HELP: &str = r"Start here (for Agents):
   trace-index query template run recent-sessions --format tsv
   trace-index query template run search-sessions -p query='<TERMS>' --format tsv
   trace-index query template run session-transcript -p session=<ID> --format tsv
+  trace-index render report.mdx -o report.html
   trace-index docs get start-here
   trace-index schema list
 
@@ -309,12 +310,46 @@ const RECORD_INSPECT_AFTER_HELP: &str = r"Behavior:
 Example:
   trace-index record inspect 12345";
 
+const RENDER_AFTER_HELP: &str = r#"Behavior:
+  Opens the index read-only (never synchronizes or mutates the database) and
+  compiles a traceshow Markdown document into a single self-contained,
+  offline-readable HTML report backed by verified indexed evidence.
+
+  Refuses to overwrite an existing output file unless --force is passed.
+  --check parses and validates all component syntax and database references
+  without reading physical trace files or writing output (exit 0 when valid;
+  exit 1 when error findings exist; warnings exit 0 unless --strict is passed).
+  When -o - is passed, rendered HTML is written to stdout and the compact JSON
+  summary envelope is written to stderr (--open cannot be combined with -o -).
+
+  Components (see `trace-index docs get how-to/render-report` for full syntax):
+    <Claim title="..." status="confirmed|refuted|warning|open" items={[1]} records={[2]}>...</Claim>
+    <Fold title="..." badge="..." open={false}>...</Fold>
+    <TraceItem id={1} label="..." paired={true} outputRecords={[2]} match="ERR" highlightLines="1-3" />
+    <TraceRecord id={2} pointer="/content" label="..." match="ERR" highlightLines="1-3" />
+    <TraceRef id={1} />  or  <TraceRef record={2} label="..." />
+    <TraceContext around={1} window={3} />  or  <TraceContext session={1} loop={0} roles="conversation,tools" />
+    <TraceTable template="shell-calls" params="session=1" />
+
+  Optional TOML frontmatter delimited by `+++` accepts: title, subtitle, author,
+  timezone, theme.
+
+Examples:
+  trace-index render --from-session 1 -o report.mdx
+  trace-index render report.mdx --check
+  trace-index render report.mdx -o report.html --force
+  trace-index render report.mdx -o report.html --manifest report.manifest.json --open"#;
+
 const RECORD_VERIFY_AFTER_HELP: &str = r"Behavior:
   Checks the original Source bytes without returning the Record body. Integrity
-  findings such as verified, source_missing, source_short, or hash_mismatch are returned as data.
+  findings such as verified, source_missing, source_short, or hash_mismatch are
+  returned as data. Passing multiple IDs or --all returns a batch summary
+  (total, verified, failed, results) sharing one handle-caching verifier.
 
-Example:
-  trace-index record verify 12345";
+Examples:
+  trace-index record verify 12345
+  trace-index record verify 12345 12346
+  trace-index record verify --all";
 
 const ASSET_EXTRACT_AFTER_HELP: &str = r"Behavior:
   Verifies the supporting Record, decodes the referenced inline payload, and
@@ -434,9 +469,79 @@ enum Command {
         command: AssetCommand,
     },
 
+    /// Compile a traceshow Markdown report into a self-contained HTML file.
+    #[command(after_help = RENDER_AFTER_HELP)]
+    Render(RenderArgs),
+
     /// Check for updates or self-update the trace-index binary from published releases.
     #[command(after_help = UPDATE_AFTER_HELP)]
     Update(UpdateArgs),
+}
+
+#[derive(Debug, Args)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "Clap validates independent CLI switches"
+)]
+pub(crate) struct RenderArgs {
+    /// Input traceshow Markdown file path, or `-` to read from stdin.
+    #[arg(
+        required_unless_present = "from_session",
+        conflicts_with = "from_session"
+    )]
+    pub(crate) input: Option<PathBuf>,
+
+    /// Scaffold a starter traceshow Markdown report for one indexed Session.
+    #[arg(long, value_name = "SESSION_ID", conflicts_with_all = ["check", "open", "manifest"])]
+    pub(crate) from_session: Option<i64>,
+
+    /// Output file path (defaults to `<input_stem>.html` or `session-<ID>.mdx`; `-` writes stdout).
+    #[arg(short, long, value_name = "PATH")]
+    pub(crate) output: Option<PathBuf>,
+
+    /// Overwrite an existing output file (and manifest sidecar if requested).
+    #[arg(long)]
+    pub(crate) force: bool,
+
+    /// Parse and validate syntax and database references without reading source files or writing HTML.
+    #[arg(long, conflicts_with_all = ["open", "manifest"])]
+    pub(crate) check: bool,
+
+    /// Promote warnings (such as bare `PascalCase` tags or unexpanded refs) to errors.
+    #[arg(long)]
+    pub(crate) strict: bool,
+
+    /// Open the rendered HTML report in the system default browser after writing.
+    #[arg(long)]
+    pub(crate) open: bool,
+
+    /// Override the report title (takes precedence over frontmatter and first H1).
+    #[arg(long)]
+    pub(crate) title: Option<String>,
+
+    /// Display timezone: `local`, `utc`, or a fixed offset such as `+08:00` or `-05:00`.
+    #[arg(long, value_name = "TZ")]
+    pub(crate) timezone: Option<String>,
+
+    /// Skip physical source-file BLAKE3 verification during rendering.
+    #[arg(long)]
+    pub(crate) no_verify: bool,
+
+    /// Omit the render timestamp for deterministic builds (also honors `SOURCE_DATE_EPOCH`).
+    #[arg(long)]
+    pub(crate) no_timestamp: bool,
+
+    /// Also write the JSON provenance manifest to an independent sidecar file.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) manifest: Option<PathBuf>,
+
+    /// Maximum items expanded by `<TraceContext>`, `<TraceTable>`, or `--from-session`.
+    #[arg(long, default_value_t = crate::interface::render::DEFAULT_CONTEXT_LIMIT)]
+    pub(crate) limit: usize,
+
+    /// Maximum evidence payload bytes embedded into one HTML page before condensing.
+    #[arg(long, default_value_t = crate::interface::render::DEFAULT_MAX_PAGE_BYTES)]
+    pub(crate) max_page_bytes: usize,
 }
 
 #[derive(Debug, Args)]
@@ -858,11 +963,16 @@ enum RecordCommand {
     #[command(after_help = RECORD_INSPECT_AFTER_HELP)]
     Inspect(RecordInspectArgs),
 
-    /// Verify one Record against its original source bytes.
+    /// Verify one or more Records against their original source bytes.
     #[command(after_help = RECORD_VERIFY_AFTER_HELP)]
     Verify {
-        /// Numeric Record identity, as returned by `records.record_id`.
-        id: i64,
+        /// Numeric Record identities, as returned by `records.record_id`.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        ids: Vec<i64>,
+
+        /// Verify every indexed Record in the database.
+        #[arg(long)]
+        all: bool,
     },
 
     /// Write one byte-exact verified Record to a file.

@@ -189,7 +189,27 @@ fn assert_incremental(root: &Path, brain: &Path, full: &Path) {
     );
     assert_eq!(
         query(root, "SELECT COUNT(*) AS n FROM items"),
-        json!([{"n":4}])
+        json!([{"n":5}])
+    );
+    let output = query(
+        root,
+        "SELECT json_extract(o.semantic, '$.role') AS role,
+                json_extract(o.semantic, '$.evidence_strength') AS strength,
+                json_extract(o.semantic, '$.value.call_item_id') = c.item_id AS paired,
+                b.text AS output_text
+           FROM items o
+           JOIN items c ON c.item_id = json_extract(o.semantic, '$.value.call_item_id')
+           JOIN blobs b ON b.blob_id = json_extract(o.semantic, '$.value.text.blob_id')
+          WHERE json_extract(o.semantic, '$.role') = 'tool.output'",
+    );
+    assert_eq!(
+        output,
+        json!([{
+            "role": "tool.output",
+            "strength": "heuristic",
+            "paired": 1,
+            "output_text": "opaque display row"
+        }])
     );
 }
 
@@ -269,4 +289,60 @@ fn projects_antigravity_loop_usage_and_keeps_incomplete_loops_null() {
             {"session_position": 1, "input": null, "cached": null, "output": null}
         ])
     );
+}
+
+#[test]
+fn reprojects_antigravity_sources_automatically_when_projection_revision_is_stale() {
+    let temporary = TempDir::new().unwrap();
+    let root = temporary.path();
+    let brain = root.join("brain");
+    let logs = brain.join(ID).join(".system_generated/logs");
+    fs::create_dir_all(&logs).unwrap();
+    let full = logs.join("transcript_full.jsonl");
+    let trace = format!(
+        "{}{}{}",
+        record(
+            0,
+            "USER_EXPLICIT",
+            "USER_INPUT",
+            &json!({"content": "check"})
+        ),
+        record(
+            1,
+            "MODEL",
+            "PLANNER_RESPONSE",
+            &json!({
+                "model": "test-model",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "echo ok"}}]
+            }),
+        ),
+        record(
+            2,
+            "MODEL",
+            "GENERIC",
+            &json!({"content": "Command exited with code 0.\n\nCommand output:\nok"}),
+        ),
+    );
+    fs::write(&full, trace).unwrap();
+    assert_eq!(sync(root, &brain)["indexed_records"], 3);
+    let record_ids_before = query(root, "SELECT record_id FROM records ORDER BY record_id");
+
+    // Simulate a pre-upgrade Format 5 database where projection_revision = 1.
+    let conn = rusqlite::Connection::open(root.join("index.sqlite")).unwrap();
+    conn.execute("UPDATE trace_sources SET projection_revision = 1", [])
+        .unwrap();
+    drop(conn);
+
+    let status_before = data(&command(root).args(["index", "status"]).output().unwrap());
+    assert_eq!(status_before["stale_projection_sources"], 1);
+
+    let reprojected = sync(root, &brain);
+    assert_eq!(reprojected["reprojected_files"], 1);
+    assert_eq!(reprojected["indexed_records"], 0);
+    assert_eq!(
+        query(root, "SELECT record_id FROM records ORDER BY record_id"),
+        record_ids_before
+    );
+    let status_after = data(&command(root).args(["index", "status"]).output().unwrap());
+    assert!(status_after.get("stale_projection_sources").is_none());
 }
