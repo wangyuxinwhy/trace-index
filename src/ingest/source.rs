@@ -9,7 +9,7 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, bail};
 
-use crate::adapters::runtime::antigravity;
+use crate::adapters::runtime::{antigravity, kimi};
 
 pub(crate) const READ_BUFFER_BYTES: usize = 64 * 1024;
 const DECOMPRESS_BUFFER_BYTES: usize = 256 * 1024;
@@ -31,23 +31,38 @@ pub(crate) fn discover_jsonl_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     for path in shadowed {
         files.remove(&path);
     }
-    prefer_antigravity_transcripts(&mut files);
+    prefer_transcripts(&mut files, |path| {
+        antigravity::transcript(path).map(|(id, full)| (id, u8::from(full)))
+    });
+    prefer_transcripts(&mut files, |path| {
+        let locator = kimi::transcript(path)?;
+        // An incomplete wire opening ranks below context, a usable wire above it.
+        let priority = if locator.wire {
+            if kimi_wire_ready(path) { 2 } else { 0 }
+        } else {
+            1
+        };
+        Some((locator.native_id(), priority))
+    });
     Ok(files.into_iter().collect())
 }
 
-fn prefer_antigravity_transcripts(files: &mut BTreeSet<PathBuf>) {
+fn prefer_transcripts(
+    files: &mut BTreeSet<PathBuf>,
+    variant: impl Fn(&Path) -> Option<(String, u8)>,
+) {
     let mut preferred = HashMap::new();
     let mut shadowed = Vec::new();
     for path in files.iter() {
-        let Some((id, full)) = antigravity::transcript(path) else {
+        let Some((id, priority)) = variant(path) else {
             continue;
         };
         match preferred.entry(id) {
             Entry::Vacant(entry) => {
-                entry.insert((path, full));
+                entry.insert((path, priority));
             }
-            Entry::Occupied(mut entry) if full && !entry.get().1 => {
-                shadowed.push(entry.insert((path, full)).0.clone());
+            Entry::Occupied(mut entry) if priority > entry.get().1 => {
+                shadowed.push(entry.insert((path, priority)).0.clone());
             }
             Entry::Occupied(_) => shadowed.push(path.clone()),
         }
@@ -64,8 +79,9 @@ fn collect_jsonl_files(path: &Path, files: &mut BTreeSet<PathBuf>) -> Result<()>
         return Ok(());
     }
     if metadata.is_file() {
-        if is_trace_file(path) {
-            files.insert(path.canonicalize()?);
+        let canonical = path.canonicalize()?;
+        if is_trace_file(&canonical) {
+            files.insert(canonical);
         }
         return Ok(());
     }
@@ -80,6 +96,21 @@ fn collect_jsonl_files(path: &Path, files: &mut BTreeSet<PathBuf>) -> Result<()>
 }
 
 fn collect_canonical_dir(dir: &Path, files: &mut BTreeSet<PathBuf>) -> Result<()> {
+    // Only the active transcript pair and dedicated subagent directories belong to Kimi.
+    // Tasks, rotated contexts and generated artifacts can themselves contain JSONL.
+    if kimi::session_dir(dir) {
+        collect_kimi_pair(dir, files);
+        let agents = dir.join("subagents");
+        if fs::symlink_metadata(&agents).is_ok_and(|m| m.is_dir()) {
+            for entry in fs::read_dir(agents)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    collect_kimi_pair(&entry.path(), files);
+                }
+            }
+        }
+        return Ok(());
+    }
     // Antigravity conversation directories hold thousands of per-step artifact
     // subdirectories under `.system_generated/steps/`. Only the two consolidated
     // transcripts in `.system_generated/logs/` are valid index inputs.
@@ -119,6 +150,44 @@ fn collect_canonical_dir(dir: &Path, files: &mut BTreeSet<PathBuf>) -> Result<()
     Ok(())
 }
 
+fn collect_kimi_pair(dir: &Path, files: &mut BTreeSet<PathBuf>) {
+    for name in ["wire.jsonl", "context.jsonl"] {
+        let path = dir.join(name);
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            files.insert(path);
+        }
+    }
+}
+
+/// A metadata line alone is not an event. Scan without buffering unbounded
+/// lines so a newly created writer cannot displace its context prematurely.
+pub(crate) fn kimi_wire_ready(path: &Path) -> bool {
+    if !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file);
+    let mut lines = 0;
+    while let Ok(buffer) = reader.fill_buf() {
+        if buffer.is_empty() {
+            break;
+        }
+        for &byte in buffer {
+            if byte == b'\n' {
+                lines += 1;
+                if lines == 2 {
+                    return true;
+                }
+            }
+        }
+        let size = buffer.len();
+        reader.consume(size);
+    }
+    false
+}
+
 fn collect_antigravity_logs(logs_dir: &Path, files: &mut BTreeSet<PathBuf>) {
     for name in ["transcript_full.jsonl", "transcript.jsonl"] {
         let candidate = logs_dir.join(name);
@@ -133,9 +202,11 @@ fn collect_antigravity_logs(logs_dir: &Path, files: &mut BTreeSet<PathBuf>) {
 }
 
 pub(crate) fn is_trace_file(path: &Path) -> bool {
-    path.extension()
+    let candidate = path
+        .extension()
         .is_some_and(|extension| extension == "jsonl")
-        || is_compressed(path)
+        || is_compressed(path);
+    candidate && (!path.ancestors().any(kimi::session_dir) || kimi::transcript(path).is_some())
 }
 
 pub(crate) fn is_compressed(path: &Path) -> bool {

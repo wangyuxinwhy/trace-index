@@ -450,7 +450,7 @@ fn structured_duration_ms(duration: Option<&Value>) -> Option<u64> {
 
 pub(super) fn merge_tool_end(item: &mut ItemProjection, ended: &PendingToolEnd) {
     item.seq = item.seq.min(ended.seq);
-    item.ui_seq = Some(ended.seq);
+    item.secondary_seqs = vec![ended.seq];
     let ItemDetail::ToolOutput { facts, .. } = &mut item.detail else {
         return;
     };
@@ -472,7 +472,7 @@ pub(super) fn merge_spawn_end(
     max_text_bytes: usize,
 ) {
     item.seq = item.seq.min(end_seq);
-    item.ui_seq = Some(end_seq);
+    item.secondary_seqs = vec![end_seq];
     semantic::AGENT_DELEGATION.clone_into(&mut item.semantic_role);
     if item.preview.is_none()
         && let ItemDetail::ToolCall { cmd, args, .. } = &item.detail

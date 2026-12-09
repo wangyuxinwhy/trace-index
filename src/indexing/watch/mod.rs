@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use super::indexer::IndexOptions;
 use super::sync::{self, SyncRoot};
 use super::telemetry::NoopProgress;
-use crate::adapters::runtime::antigravity;
+use crate::adapters::runtime::{antigravity, kimi};
 use crate::storage::db::{Store, display_database_path};
 
 pub(crate) mod service;
@@ -682,6 +682,12 @@ impl PathFilter {
                 return false;
             }
         }
+        if path.ancestors().any(kimi::session_dir) {
+            return kimi::transcript(path).is_some_and(|locator| {
+                locator.wire
+                    || !crate::ingest::source::kimi_wire_ready(&path.with_file_name("wire.jsonl"))
+            });
+        }
         // Inside an Antigravity conversation tree, ignore thousands of non-transcript
         // files under `.system_generated/steps/` and artifacts, and skip compact
         // `transcript.jsonl` notifications whenever sibling `transcript_full.jsonl`
@@ -931,6 +937,28 @@ mod tests {
             "short transcript must be skipped once transcript_full.jsonl exists"
         );
         assert!(filter.accepts(&full));
+    }
+
+    #[test]
+    fn kimi_watch_filters_relay_artifacts_and_waits_for_complete_wire_opening() {
+        let tmp = tempdir().unwrap();
+        let dir = tmp
+            .path()
+            .join("sessions/0123456789abcdef0123456789abcdef/12345678-1234-4321-abcd-1234567890ab");
+        std::fs::create_dir_all(&dir).unwrap();
+        let filter = PathFilter::new(&tmp.path().join("index.sqlite"), &[], &BTreeSet::new());
+        let context = dir.join("context.jsonl");
+        let wire = dir.join("wire.jsonl");
+        assert!(filter.accepts(&context));
+        for noise in ["tasks/a/output.jsonl", "context_1.jsonl", "state.json"] {
+            assert!(!filter.accepts(&dir.join(noise)));
+        }
+        std::fs::write(&wire, "header\npartial").unwrap();
+        assert!(filter.accepts(&context));
+        std::fs::write(&wire, "header\nevent\n").unwrap();
+        assert!(!filter.accepts(&context));
+        assert!(filter.accepts(&wire));
+        assert!(filter.accepts(&dir.join("subagents/worker/context.jsonl")));
     }
 
     #[test]

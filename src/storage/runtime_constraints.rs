@@ -169,7 +169,11 @@ mod tests {
     use super::*;
     use crate::storage::{db::Store, public_schema::recreate_public_views};
 
-    fn legacy(path: &std::path::Path, omitted_runtimes: &[&str]) -> Connection {
+    fn legacy(
+        path: &std::path::Path,
+        omitted_runtimes: &[&str],
+        has_projection_revision: bool,
+    ) -> Connection {
         let connection = Connection::open(path).unwrap();
         crate::storage::db::register_query_functions(&connection, 5).unwrap();
         let mut ddl = CREATE_SCHEMA.to_owned();
@@ -178,10 +182,20 @@ mod tests {
         }
         connection.execute_batch(&ddl).unwrap();
         recreate_public_views(&connection).unwrap();
+        // Format 5 releases with every Runtime except Kimi had adapter_revision.
+        if omitted_runtimes != ["kimi"] {
+            connection
+                .execute_batch("ALTER TABLE trace_sources DROP COLUMN adapter_revision")
+                .unwrap();
+        }
+        if !has_projection_revision {
+            connection
+                .execute_batch("ALTER TABLE trace_sources DROP COLUMN projection_revision")
+                .unwrap();
+        }
         connection
             .execute_batch(
                 "PRAGMA user_version=5;
-                 ALTER TABLE trace_sources DROP COLUMN adapter_revision;
                  INSERT INTO trace_sources(id,adapter,path) VALUES(11,'codex','/legacy.jsonl');
                  INSERT INTO trace_records(id,source_id,seq,byte_offset,byte_length,raw_hash,parse_status)
                      VALUES(22,11,0,0,1,'fingerprint','ok');
@@ -196,20 +210,28 @@ mod tests {
                  CREATE INDEX extra_source_index ON trace_sources(status);",
             )
             .unwrap();
+        if has_projection_revision {
+            // Use a non-default checkpoint to prove the table copy preserves it.
+            connection
+                .execute_batch("UPDATE trace_sources SET projection_revision=2 WHERE id=11;")
+                .unwrap();
+        }
         connection
     }
 
     #[test]
     fn writer_upgrades_legacy_checks_and_preserves_ids_foreign_keys_and_triggers() {
-        for omitted in [
-            &["dsh"][..],
-            &["antigravity", "dsh"][..],
-            &["traex", "workbuddy"][..],
-            &["workbuddy"][..],
+        for (omitted, has_projection_revision) in [
+            (&["dsh"][..], false),
+            (&["antigravity", "dsh"][..], false),
+            (&["traex", "workbuddy"][..], false),
+            (&["workbuddy"][..], false),
+            (&["kimi"][..], false),
+            (&["kimi"][..], true),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("legacy.sqlite");
-            drop(legacy(&path, omitted));
+            drop(legacy(&path, omitted, has_projection_revision));
 
             let reader = Store::open_read_only(&path).unwrap();
             let before: String = reader
@@ -225,14 +247,15 @@ mod tests {
 
             let writer = Store::open(&path).unwrap();
             let db = writer.connection();
+            let expected_projection_revision = if has_projection_revision { 2 } else { 1 };
             assert_eq!(
                 db.query_row(
-                    "SELECT adapter_revision FROM trace_sources WHERE id=11",
+                    "SELECT adapter_revision, projection_revision FROM trace_sources WHERE id=11",
                     [],
-                    |r| r.get::<_, u32>(0)
+                    |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?))
                 )
                 .unwrap(),
-                0
+                (0, expected_projection_revision)
             );
             assert_eq!(
                 db.query_row("SELECT record_id FROM records", [], |r| r.get::<_, i64>(0))
@@ -337,7 +360,7 @@ mod tests {
     #[test]
     fn migration_failure_rolls_back_and_restores_connection_settings() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = legacy(&dir.path().join("legacy.sqlite"), &["dsh"]);
+        let mut db = legacy(&dir.path().join("legacy.sqlite"), &["dsh"], false);
         // An unexpected column must fail the copy instead of silently dropping
         // data or partially upgrading only the first table.
         db.execute_batch("ALTER TABLE domain_sessions ADD COLUMN unexpected TEXT;")

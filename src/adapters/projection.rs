@@ -170,8 +170,8 @@ pub(crate) struct ItemProjection {
     /// Line number of the primary physical witness. Differs from `seq` when the
     /// user-interface record was seen before its model-input twin.
     pub record_seq: u64,
-    /// Line number of the second physical witness, when one was paired.
-    pub ui_seq: Option<u64>,
+    /// Additional physical witnesses, including paired messages and streamed arguments.
+    pub secondary_seqs: Vec<u64>,
     pub ts_ms: Option<i64>,
     pub semantic_role: String,
     pub basis: String,

@@ -1073,7 +1073,7 @@ impl ClaudeProjector {
         let item = ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms,
             semantic_role: seed.semantic_role,
             basis: seed.basis.to_owned(),

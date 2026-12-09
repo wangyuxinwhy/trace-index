@@ -18,8 +18,8 @@ use serde_json::Value;
 
 use super::indexer::{
     DiscoveredFile, IndexOptions, MAX_ADAPTER_DETECTION_BYTES, RunSink, SyncScratch,
-    UnrecognizedSource, antigravity_replacement, detect_adapter, ensure_source_row,
-    finalize_projected_session, index_source, insert_record, record_source_outcome, source_status,
+    UnrecognizedSource, detect_adapter, ensure_source_row, finalize_projected_session,
+    index_source, insert_record, record_source_outcome, source_status, transcript_replacement,
     write_projected_session,
 };
 use super::telemetry::{IndexPhase, IndexTelemetry, PersistTable};
@@ -370,7 +370,7 @@ fn persist_prepared_new_source(
         .connection_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .context("failed to start index transaction")?;
-    let replaced_transcript = antigravity_replacement(&transaction, prepared.adapter, canonical)?;
+    let replaced_transcript = transcript_replacement(&transaction, prepared.adapter, canonical)?;
     let source_id = ensure_source_row(&transaction, None, prepared.adapter, &path_string)?;
 
     let mut record_ids = HashMap::with_capacity(prepared.records.len());

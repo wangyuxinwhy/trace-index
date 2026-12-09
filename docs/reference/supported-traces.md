@@ -1,11 +1,11 @@
 ---
 title: Supported Trace Formats
-description: Recognized Codex, Pi, Claude Code, Antigravity CLI, DeepSeek Harness (DSH), TraeX, and WorkBuddy JSONL Sources and edge-case behavior.
+description: Recognized Codex, Pi, Claude Code, Antigravity CLI, DeepSeek Harness (DSH), TraeX, WorkBuddy, and legacy Kimi CLI JSONL Sources and edge-case behavior.
 ---
 
 # Supported Trace Formats
 
-Trace Index recognizes JSONL Sources written by Codex, Pi, Claude Code, Antigravity CLI, DeepSeek Harness (DSH), TraeX, and WorkBuddy. A Source must provide enough Runtime evidence to establish one logical Session identity before domain facts are published.
+Trace Index recognizes JSONL Sources written by Codex, Pi, Claude Code, Antigravity CLI, DeepSeek Harness (DSH), TraeX, WorkBuddy, and legacy Kimi CLI. A Source must provide enough Runtime evidence to establish one logical Session identity before domain facts are published.
 
 ## Common ingestion behavior
 
@@ -64,6 +64,18 @@ The Runtime key is `workbuddy` for the Responses-style JSONL protocol shared by 
 User messages provide heuristic Loop groupings. A complete user-query envelope, optionally preceded by Runtime reminder blocks, is separated from its Runtime context; unwrapped user-role input remains heuristic human evidence. Internal compaction, context, and skipped/error notices do not open user Loops. Assistant text, exposed raw reasoning, image presence, tool arguments, call-to-output links, declared Bash commands, structured exit codes, model identity from assistant metadata, and ranked Session titles are projected when available. Items observed before a user request remain Session-level Items.
 
 The last completed assistant message is a heuristic final-answer candidate only while no later assistant generation, reasoning, tool call, or tool result establishes continued execution. Appending such activity reclassifies the candidate as commentary on the next sync. Message completion does not establish an outer execution outcome: Loop end and outcome remain absent. Usage, native outer-execution identities, lineage, and subagent relationships are not currently projected. Bookkeeping and unsupported native shapes remain Records; the Adapter does not infer those missing facts from text or message adjacency.
+
+## Legacy Kimi CLI (Python)
+
+The adapter targets the archived Python `kimi-cli` (producer contract: 1.52.0). It does not support the current Kimi Code CLI layout under `~/.kimi-code/sessions`, where logs live in `agents/<id>/wire.jsonl`.
+
+The Runtime key is `kimi`. Automatic discovery looks under `~/.kimi/sessions`. Keep the native `sessions/<workspace-hash>/<session-uuid>/` layout when moving traces. The directory UUID identifies the Session. Under `subagents/<agent-id>/`, each child has a parent-scoped native ID (`<session-uuid>/subagents/<agent-id>`) and a `delegated_from` reference when its parent is indexed. Subagent inputs project as `agent.delegation`. Session `name` remains absent.
+
+The preferred Source is the versioned `wire.jsonl` event log (1.x metadata header). Discovery waits for two newline-terminated wire Records, the header and a following line. Until then it selects the active `context.jsonl` model history when available. The first successful wire sync atomically replaces the indexed context for that identity. Promotion requires an accepted header and at least one timestamped event envelope with a string message type and an object payload. A failed promotion preserves the previous projection. To use a readable context before wire promotion, pass its path explicitly. Rotated contexts can repeat history. They, mutable `state.json` settings, and task artifacts are excluded. Forwarded child events remain parent Records. Index the child directory to query its own execution.
+
+Wire turn starts and ends delimit Loops. An end can follow success, cancellation, or failure, so outcome stays absent. Wire events supply timestamps, inputs, steering, exposed reasoning, text, tool calls and ID-correlated outputs. The last assistant text parts before an observed turn end are heuristic final-answer candidates when no subsequent step or tool activity continued the work. A declared `Shell` call with complete command arguments provides shell structure. Fragmented arguments retain their supporting Records. The tool error flag describes the invocation; the process exit code stays absent. Loop usage sums step token reports only when every observed step supplied counts.
+
+Context-only user messages give heuristic request groupings. System prompts, tagged context injections and tagged compaction summaries have separate Runtime roles. Context assistant text is heuristic commentary. Context checkpoints and token-count snapshots remain Records. Context event times, native turn IDs, model identity, working directory and session creation time are unavailable from these mappings.
 
 ## Runtime evolution
 

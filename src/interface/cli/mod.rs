@@ -659,7 +659,7 @@ enum ConfigCommand {
 
         #[arg(
             long,
-            help = "Add standard Codex, Pi, Claude Code, Antigravity CLI, and DeepSeek Harness (DSH) roots that currently exist"
+            help = "Add standard Codex, Pi, Claude Code, Antigravity CLI, DeepSeek Harness (DSH), TraeX, WorkBuddy/CodeBuddy, and legacy Kimi CLI roots that currently exist"
         )]
         discover: bool,
     },
@@ -1147,7 +1147,7 @@ enum SessionCommand {
 
 #[derive(Debug, Args)]
 struct MetadataTarget {
-    /// Runtime owning the native identity: codex, pi, claude, antigravity, dsh, traex or workbuddy
+    /// Runtime owning the native identity: codex, pi, claude, antigravity, dsh, traex, workbuddy or kimi
     #[arg(long)]
     runtime: String,
     /// Stable Runtime-native Session id; not the index-local integer `session_id`

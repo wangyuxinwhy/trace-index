@@ -737,6 +737,7 @@ fn discover_standard_roots(context: &ResolutionContext) -> Result<Vec<FileRootCo
         ("workbuddy", home.join(".workbuddy/projects")),
         ("workbuddy-ai", home.join(".workbuddy-ai/projects")),
         ("codebuddy", home.join(".codebuddy/projects")),
+        ("kimi", home.join(".kimi/sessions")),
     ]
     .into_iter()
     .filter(|(_, path)| path.is_dir())

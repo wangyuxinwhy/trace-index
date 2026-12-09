@@ -767,6 +767,9 @@ fn load_existing_item_records(
         let (item_id, rec_id) = row.context("failed to read existing Item record")?;
         records_by_item.entry(item_id).or_default().push(rec_id);
     }
+    for ids in records_by_item.values_mut() {
+        ids.sort_unstable();
+    }
     Ok(records_by_item)
 }
 
@@ -954,7 +957,7 @@ mod tests {
         ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms: Some(1_000 + i64::try_from(seq).expect("seq") * 100),
             semantic_role: role.to_owned(),
             basis: semantic::basis::RECORD_KIND.to_owned(),
@@ -969,7 +972,7 @@ mod tests {
         ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms: Some(1_000 + i64::try_from(seq).expect("seq") * 100),
             semantic_role: semantic::AGENT_TOOL_CALL.to_owned(),
             basis: semantic::basis::RECORD_KIND.to_owned(),
@@ -992,7 +995,7 @@ mod tests {
         ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms: Some(1_000 + i64::try_from(seq).expect("seq") * 100),
             semantic_role: semantic::TOOL_OUTPUT.to_owned(),
             basis: semantic::basis::RECORD_KIND.to_owned(),
@@ -1513,7 +1516,7 @@ mod tests {
         ItemProjection {
             seq,
             record_seq: seq,
-            ui_seq: None,
+            secondary_seqs: Vec::new(),
             ts_ms: Some(1_000 + i64::try_from(seq).expect("seq") * 100),
             semantic_role: semantic::AGENT_TOOL_CALL.to_owned(),
             basis: semantic::basis::RECORD_KIND.to_owned(),
@@ -1540,7 +1543,7 @@ mod tests {
             ItemProjection {
                 seq: 3,
                 record_seq: 3,
-                ui_seq: None,
+                secondary_seqs: Vec::new(),
                 ts_ms: Some(1_300),
                 semantic_role: semantic::RUNTIME_COMPACTION.to_owned(),
                 basis: semantic::basis::RECORD_KIND.to_owned(),

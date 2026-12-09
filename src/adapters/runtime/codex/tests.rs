@@ -117,7 +117,7 @@ fn structured_end_merges_into_existing_tool_output() {
     assert_eq!(facts.duration_ms, Some(60_001));
     assert_eq!(facts.exit_code, Some(1));
     assert_eq!(facts.nonzero_exit, Some(true));
-    assert_eq!(item.ui_seq, Some(3));
+    assert_eq!(item.secondary_seqs, [3]);
 }
 
 #[test]
@@ -336,7 +336,7 @@ fn spawn_end_and_prior_activity_link_existing_items() {
         items[0].linked_session_native_id.as_deref(),
         Some("child-session")
     );
-    assert_eq!(items[0].ui_seq, Some(3));
+    assert_eq!(items[0].secondary_seqs, [3]);
     assert_eq!(items[1].semantic_role, semantic::SUBAGENT_ACTIVITY);
     assert_eq!(items[2].semantic_role, semantic::SUBAGENT_REPORT);
     assert_eq!(
@@ -386,7 +386,7 @@ fn legacy_spawn_output_links_the_delegation() {
         delegation.linked_session_native_id.as_deref(),
         Some("child-session")
     );
-    assert_eq!(delegation.ui_seq, Some(3));
+    assert_eq!(delegation.secondary_seqs, [3]);
     assert_eq!(
         super::spawn_output_native_id(
             "You are the newly spawned agent. The prior conversation history was forked.",
@@ -530,7 +530,7 @@ fn first_human_message_after_agent_output_is_steering() {
     assert_eq!(items[0].semantic_role, semantic::AGENT_COMMENTARY);
     assert_eq!(items[1].semantic_role, semantic::HUMAN_STEERING);
     assert_eq!(items[1].record_seq, 4);
-    assert_eq!(items[1].ui_seq, Some(3));
+    assert_eq!(items[1].secondary_seqs, [3]);
 }
 
 #[test]

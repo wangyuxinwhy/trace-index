@@ -462,7 +462,7 @@ fn tool_outputs_correlate_bash_and_pwsh_markers_and_deduplicate_compaction() {
     assert_eq!(items.len(), 9);
     assert_eq!(items[8].semantic_role, semantic::RUNTIME_COMPACTION);
     assert_eq!(items[8].record_seq, 10);
-    assert_eq!(items[8].ui_seq, Some(11));
+    assert_eq!(items[8].secondary_seqs, [11]);
     assert_eq!(
         items[8].preview.as_ref().unwrap().text.as_deref(),
         Some("retained summary")

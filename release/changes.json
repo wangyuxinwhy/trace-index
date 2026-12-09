@@ -42,6 +42,13 @@
     "summary": "Index WorkBuddy and CodeBuddy traces with correlated tool results."
   },
   {
+    "capability_id": "kimi",
+    "audience": "runtime",
+    "runtime": "kimi",
+    "trace_roots": [".kimi/sessions"],
+    "summary": "Index legacy Python Kimi CLI wire and context transcripts, including subagent sessions."
+  },
+  {
     "capability_id": "agent-update-notices",
     "audience": "all",
     "summary": "Discover published Trace Index capabilities relevant to an Agent's current work."
