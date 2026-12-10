@@ -206,6 +206,7 @@ pub(crate) static INJECTION_TAGS: &[(&str, &str)] = &[
     ("user-prompt-submit-hook", RUNTIME_HOOK_OUTPUT),
     ("ide_selection", RUNTIME_IDE_CONTEXT),
     ("task-notification", SUBAGENT_REPORT),
+    ("agentnet-delivery", RUNTIME_NOTICE),
 ];
 
 /// Untagged injections, matched by their opening text.
@@ -288,6 +289,19 @@ pub(crate) static PI_CUSTOM_MESSAGE_TYPES: &[(&str, &str)] = &[
     // pi-subagents/src/extension/control-notices.ts: a control event about a
     // subagent, neither its task nor its result.
     ("subagent_control_notice", SUBAGENT_ACTIVITY),
+    // Subagent completion report delivered as a Pi custom_message.
+    ("subagent-complete", SUBAGENT_REPORT),
+    // AgentNet, peer-agent, monitor, and web-search async notifications.
+    ("agentnet-event", RUNTIME_NOTICE),
+    ("agentnet-info", RUNTIME_NOTICE),
+    ("agents-event", RUNTIME_NOTICE),
+    ("agents-info", RUNTIME_NOTICE),
+    ("agents-wake", RUNTIME_NOTICE),
+    ("monitor-event", RUNTIME_NOTICE),
+    ("bg-monitor", RUNTIME_NOTICE),
+    ("web-search-content-ready", RUNTIME_NOTICE),
+    ("agents-work-status", RUNTIME_STATE),
+    ("agents-work-check", RUNTIME_STATE),
 ];
 
 /// The role a Pi extension message type names, and the evidence for it.

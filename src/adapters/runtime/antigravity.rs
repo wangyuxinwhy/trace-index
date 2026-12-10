@@ -106,6 +106,7 @@ pub(crate) struct AntigravityProjector {
     /// The active Loop observed a model step whose accounting was absent, so
     /// its total is unknown rather than the sum of the remaining steps.
     usage_incomplete: bool,
+    active_loop_has_planner: bool,
     pending_calls: VecDeque<PendingToolCall>,
 }
 
@@ -155,12 +156,15 @@ pub(crate) struct AntigravityTailProjector {
     delta: AntigravityTailDelta,
     max_text_bytes: usize,
     usage_incomplete: bool,
+    active_loop_has_planner: bool,
     pending_calls: VecDeque<PendingToolCall>,
     seen_planner_in_tail: bool,
 }
 
 trait StepTarget {
     fn open_loop(&mut self, projected_loop: LoopProjection);
+    fn has_active_loop(&self) -> bool;
+    fn active_loop_has_planner(&self) -> bool;
     fn set_active_loop_model(&mut self, model: Model);
     fn push_item(&mut self, item: ItemProjection);
     /// `None` reports a model step whose accounting is absent.
@@ -172,6 +176,9 @@ trait StepTarget {
     /// Returns `true` when a leading `GENERIC` step cannot be paired without
     /// prefix state and the tail projector must fall back to full replay.
     fn needs_prefix_for_generic(&mut self) -> bool;
+    /// Returns `true` when a `SYSTEM_MESSAGE` arrives in a tail before any new
+    /// Loop has opened, requiring prefix replay to decide Loop boundaries.
+    fn needs_prefix_for_system_message(&mut self) -> bool;
 }
 
 fn accumulate(total: &mut Option<Usage>, incomplete: &mut bool, sample: Option<Usage>) {
@@ -189,6 +196,15 @@ impl StepTarget for AntigravityProjector {
     fn open_loop(&mut self, projected_loop: LoopProjection) {
         self.session.loops.push(projected_loop);
         self.usage_incomplete = false;
+        self.active_loop_has_planner = false;
+    }
+
+    fn has_active_loop(&self) -> bool {
+        !self.session.loops.is_empty()
+    }
+
+    fn active_loop_has_planner(&self) -> bool {
+        self.active_loop_has_planner
     }
 
     fn set_active_loop_model(&mut self, model: Model) {
@@ -224,9 +240,17 @@ impl StepTarget for AntigravityProjector {
         self.pending_calls.pop_front()
     }
 
-    fn note_planner_step(&mut self) {}
+    fn note_planner_step(&mut self) {
+        if !self.session.loops.is_empty() {
+            self.active_loop_has_planner = true;
+        }
+    }
 
     fn needs_prefix_for_generic(&mut self) -> bool {
+        false
+    }
+
+    fn needs_prefix_for_system_message(&mut self) -> bool {
         false
     }
 }
@@ -235,6 +259,15 @@ impl StepTarget for AntigravityTailProjector {
     fn open_loop(&mut self, projected_loop: LoopProjection) {
         self.delta.new_loops.push(projected_loop);
         self.usage_incomplete = false;
+        self.active_loop_has_planner = false;
+    }
+
+    fn has_active_loop(&self) -> bool {
+        !self.delta.new_loops.is_empty()
+    }
+
+    fn active_loop_has_planner(&self) -> bool {
+        self.active_loop_has_planner
     }
 
     fn set_active_loop_model(&mut self, model: Model) {
@@ -281,10 +314,21 @@ impl StepTarget for AntigravityTailProjector {
 
     fn note_planner_step(&mut self) {
         self.seen_planner_in_tail = true;
+        if !self.delta.new_loops.is_empty() {
+            self.active_loop_has_planner = true;
+        }
     }
 
     fn needs_prefix_for_generic(&mut self) -> bool {
         if !self.seen_planner_in_tail {
+            self.delta.requires_prefix_replay = true;
+            return true;
+        }
+        false
+    }
+
+    fn needs_prefix_for_system_message(&mut self) -> bool {
+        if self.delta.new_loops.is_empty() {
             self.delta.requires_prefix_replay = true;
             return true;
         }
@@ -298,6 +342,7 @@ impl AntigravityTailProjector {
             delta: AntigravityTailDelta::default(),
             max_text_bytes,
             usage_incomplete: false,
+            active_loop_has_planner: false,
             pending_calls: VecDeque::new(),
             seen_planner_in_tail: false,
         }
@@ -336,6 +381,7 @@ impl AntigravityProjector {
             },
             max_text_bytes,
             usage_incomplete: false,
+            active_loop_has_planner: false,
             pending_calls: VecDeque::new(),
         }
     }
@@ -364,9 +410,43 @@ impl AntigravityProjector {
             self.session.identity_confirmed = true;
             self.session.start_seq = seq;
         }
+        self.session.started_at = self.session.started_at.or_else(|| timestamp(value));
+        if self.session.delegated_from_native_id.is_none()
+            && !self.active_loop_has_planner
+            && self.session.loops.len() <= 1
+            && string(value, "source") == Some("SYSTEM")
+            && string(value, "type") == Some("SYSTEM_MESSAGE")
+            && let Some(parent_uuid) = string(value, "content")
+                .and_then(|text| parse_delegated_parent_uuid(text, &self.session.session_uuid))
+        {
+            self.session.delegated_from_native_id = Some(parent_uuid);
+            self.session.delegated_from_record_seq = Some(seq);
+        }
         let max_text_bytes = self.max_text_bytes;
         project_step(self, seq, value, max_text_bytes);
     }
+}
+
+fn parse_delegated_parent_uuid(content: &str, self_uuid: &str) -> Option<String> {
+    let rest = content.split("sender=").nth(1)?;
+    let token = rest.split_whitespace().next()?;
+    // Background task wakeups carry `<self_uuid>/task-N`; Swarm board notices
+    // carry `sender=system`. Only a bare conversation UUID names a parent.
+    if token.contains('/') || token == self_uuid || !is_uuid_like(token) {
+        return None;
+    }
+    Some(token.to_owned())
+}
+
+fn is_uuid_like(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(idx, &b)| match idx {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
 }
 
 fn project_step(target: &mut impl StepTarget, seq: u64, value: &Value, max_text_bytes: usize) {
@@ -393,10 +473,29 @@ fn project_step(target: &mut impl StepTarget, seq: u64, value: &Value, max_text_
         }
         (Some("MODEL"), Some("PLANNER_RESPONSE")) => project_planner_response(target, &step),
         (Some("MODEL"), Some("GENERIC")) => project_generic_tool_output(target, &step),
-        (Some("SYSTEM" | "SYSTEM_SDK"), Some("SYSTEM_MESSAGE"))
+        (Some(source @ ("SYSTEM" | "SYSTEM_SDK")), Some("SYSTEM_MESSAGE"))
             if string(value, "content").is_some() =>
         {
-            target.push_item(step.message(semantic::RUNTIME_UNKNOWN, basis::NATIVE_SUBTYPE));
+            if target.needs_prefix_for_system_message() {
+                return;
+            }
+            let item = step.message(semantic::RUNTIME_NOTICE, basis::NATIVE_SUBTYPE);
+            let opens_loop = !target.has_active_loop()
+                || (source == "SYSTEM_SDK" && target.active_loop_has_planner());
+            if opens_loop {
+                target.clear_pending_calls();
+                target.open_loop(LoopProjection {
+                    native_id: None,
+                    start_seq: seq,
+                    end_record_seq: None,
+                    outcome: None,
+                    model: None,
+                    usage: None,
+                    items: vec![item],
+                });
+            } else {
+                target.push_item(item);
+            }
         }
         (Some("SYSTEM"), Some("ERROR_MESSAGE")) => {
             let mut item = step.message(semantic::RUNTIME_NOTICE, basis::NATIVE_SUBTYPE);
@@ -405,12 +504,24 @@ fn project_step(target: &mut impl StepTarget, seq: u64, value: &Value, max_text_
             }
             target.push_item(item);
         }
-        // Compaction checkpoints remain physical Records (no Item), but when
-        // they report model token counts those tokens belong to the active Loop.
-        (Some("SYSTEM"), Some("CHECKPOINT")) if has_any_usage_field(value) => {
-            target.account(step_usage(value));
+        // Compaction checkpoints account model tokens when present and publish
+        // their compaction summary text as `runtime.compaction_summary`.
+        (Some("SYSTEM"), Some("CHECKPOINT")) => {
+            if has_any_usage_field(value) {
+                target.account(step_usage(value));
+            }
+            if let Some(summary) = step.blob("content") {
+                let mut item = step.item(
+                    semantic::RUNTIME_COMPACTION,
+                    basis::NATIVE_SUBTYPE,
+                    Some(summary),
+                    ItemDetail::Message { has_images: false },
+                );
+                item.searchable = false;
+                target.push_item(item);
+            }
         }
-        // Token-free checkpoints and non-model display rows remain physical Records.
+        // Non-model display rows remain physical Records.
         _ => {}
     }
 }
@@ -454,11 +565,28 @@ fn project_planner_response(target: &mut impl StepTarget, step: &Step<'_>) {
             },
         ));
     }
+    let status = string(step.value, "status");
+    let calls = step.value.get("tool_calls").and_then(Value::as_array);
+    let has_tool_calls = calls.is_some_and(|list| !list.is_empty());
     if string(step.value, "content").is_some() {
-        target
-            .push_item(step.message(semantic::AGENT_COMMENTARY, basis::PHASE_FALLBACK_COMMENTARY));
+        let role = if !has_tool_calls && !matches!(status, Some("ERROR" | "CANCELED")) {
+            semantic::AGENT_FINAL_ANSWER
+        } else {
+            semantic::AGENT_COMMENTARY
+        };
+        target.push_item(step.message(role, basis::PHASE_FALLBACK_COMMENTARY));
     }
-    if let Some(calls) = step.value.get("tool_calls").and_then(Value::as_array) {
+    if let Some(error) = step.blob("error") {
+        let mut item = step.item(
+            semantic::RUNTIME_NOTICE,
+            basis::NATIVE_SUBTYPE,
+            Some(error),
+            ItemDetail::Message { has_images: false },
+        );
+        item.searchable = false;
+        target.push_item(item);
+    }
+    if let Some(calls) = calls {
         let called_at = timestamp(step.value);
         for (position, call) in calls.iter().enumerate() {
             if let Some(name) = string(call, "name") {
@@ -510,7 +638,9 @@ fn project_generic_tool_output(target: &mut impl StepTarget, step: &Step<'_>) {
     } else {
         None
     };
-    let nonzero_exit = if status == Some("ERROR") || exit_code.is_some_and(|code| code != 0) {
+    let nonzero_exit = if matches!(status, Some("ERROR" | "CANCELED" | "INVALID"))
+        || exit_code.is_some_and(|code| code != 0)
+    {
         Some(true)
     } else if exit_code == Some(0) && status == Some("DONE") {
         Some(false)
@@ -961,5 +1091,104 @@ mod tests {
             incomplete_tail.finish().leading_usage,
             LeadingUsage::Incomplete
         );
+    }
+
+    #[test]
+    fn projects_system_message_loops_started_at_delegation_checkpoint_and_final_answer() {
+        let mut projector =
+            AntigravityProjector::new("11111111-1111-1111-1111-111111111111".to_owned(), 4096);
+        projector.push(
+            0,
+            &step(
+                0,
+                "SYSTEM",
+                "SYSTEM_MESSAGE",
+                &json!({
+                    "content": "[Message] sender=22222222-2222-2222-2222-222222222222 content=audit this"
+                }),
+            ),
+        );
+        projector.push(
+            1,
+            &step(
+                1,
+                "MODEL",
+                "PLANNER_RESPONSE",
+                &json!({
+                    "model": "gemini-4-neon-high",
+                    "input_tokens": 100,
+                    "cache_read_tokens": 200,
+                    "output_tokens": 30,
+                    "content": "all done"
+                }),
+            ),
+        );
+        projector.push(
+            2,
+            &step(
+                2,
+                "SYSTEM",
+                "CHECKPOINT",
+                &json!({"content": "# Resuming from a compaction\nsummary"}),
+            ),
+        );
+        projector.push(
+            3,
+            &step(
+                3,
+                "SYSTEM_SDK",
+                "SYSTEM_MESSAGE",
+                &json!({"content": "AgentNet batch 0002"}),
+            ),
+        );
+        projector.push(
+            4,
+            &step(
+                4,
+                "MODEL",
+                "PLANNER_RESPONSE",
+                &json!({
+                    "model": "gemini-4-neon-high",
+                    "status": "ERROR",
+                    "error": "provider timeout",
+                    "input_tokens": 10,
+                    "cache_read_tokens": 0,
+                    "output_tokens": 0
+                }),
+            ),
+        );
+
+        let session = projector.finish();
+        assert!(session.started_at.is_some());
+        assert_eq!(
+            session.delegated_from_native_id.as_deref(),
+            Some("22222222-2222-2222-2222-222222222222")
+        );
+        assert_eq!(session.delegated_from_record_seq, Some(0));
+        assert_eq!(session.loops.len(), 2);
+        assert_eq!(
+            session.loops[0].model.as_ref().map(|m| m.id.as_str()),
+            Some("gemini-4-neon-high")
+        );
+        assert!(session.loops[0].usage.is_some());
+        let roles0: Vec<&str> = session.loops[0]
+            .items
+            .iter()
+            .map(|item| item.semantic_role.as_str())
+            .collect();
+        assert_eq!(
+            roles0,
+            [
+                "runtime.notice",
+                "agent.final_answer",
+                "runtime.compaction_summary"
+            ]
+        );
+        let roles1: Vec<&str> = session.loops[1]
+            .items
+            .iter()
+            .map(|item| item.semantic_role.as_str())
+            .collect();
+        assert_eq!(roles1, ["runtime.notice", "runtime.notice"]);
     }
 }

@@ -38,20 +38,18 @@ impl AdapterKind {
     /// Runtimes.
     pub(crate) const fn projection_revision(self) -> u32 {
         match self {
-            Self::Antigravity => 2,
-            Self::Codex
-            | Self::Pi
-            | Self::Claude
-            | Self::Dsh
-            | Self::Traex
-            | Self::Workbuddy
-            | Self::Kimi => 1,
+            Self::Antigravity => 3,
+            Self::Codex | Self::Pi | Self::Claude => 2,
+            Self::Dsh | Self::Traex | Self::Workbuddy | Self::Kimi => 1,
         }
     }
 
     pub(crate) fn projection_revision_for_name(name: &str) -> u32 {
         match name {
             "antigravity" => Self::Antigravity.projection_revision(),
+            "codex" => Self::Codex.projection_revision(),
+            "pi" => Self::Pi.projection_revision(),
+            "claude" => Self::Claude.projection_revision(),
             _ => 1,
         }
     }

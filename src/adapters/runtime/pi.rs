@@ -209,15 +209,11 @@ impl SessionBuilder {
         if self.pending_model.is_none() && self.pending_effort.is_none() {
             return;
         }
-        let model = self.pending_model.take();
-        let effort = self.pending_effort.take();
         let Some(turn) = self.active_loop.as_mut() else {
-            self.pending_model = model;
-            self.pending_effort = effort;
             return;
         };
-        turn.model = turn.model.take().or(model);
-        turn.effort = turn.effort.take().or(effort);
+        turn.model = turn.model.take().or_else(|| self.pending_model.clone());
+        turn.effort = turn.effort.take().or_else(|| self.pending_effort.clone());
     }
 
     /// Opens the Loop a human message begins.
@@ -341,6 +337,7 @@ impl PiProjector {
             "custom_message" => self.custom_message(seq, value, ts_ms),
             "context_edit" => self.context_edit(seq, value, ts_ms),
             "session_info" => self.session_info(seq, value),
+            "usage" => self.standalone_usage(seq, value),
             SETTINGS_MODEL => self.model_change(seq, value),
             SETTINGS_EFFORT => self.effort_change(seq, value),
             // Settings, labels, extension state, and unknown entry types remain
@@ -386,6 +383,9 @@ impl PiProjector {
         let provider = string(message, "provider").map(str::to_owned);
         let effort = string(message, "thinkingLevel").map(str::to_owned);
         let stop_reason = string(message, "stopReason").map(str::to_owned);
+        let error_message = string(message, "errorMessage")
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned);
         let usage = message.get("usage").and_then(|usage| {
             projection::normalized_usage(
                 usage.get("input").and_then(Value::as_u64),
@@ -491,8 +491,8 @@ impl PiProjector {
         // shape: contiguous thinking, then contiguous text, then tool calls.
         // Keep that real order without an ordering layer for shapes Pi has not
         // produced.
-        if let Some(reasoning) = reasoning {
-            let preview = self.blob(&reasoning);
+        if let Some((reasoning_body, representation)) = reasoning {
+            let preview = reasoning_body.as_deref().map(|body| self.blob(body));
             self.session_mut(seq).loop_mut(seq).push(ItemProjection {
                 seq,
                 record_seq: seq,
@@ -500,10 +500,8 @@ impl PiProjector {
                 ts_ms,
                 semantic_role: semantic::AGENT_REASONING.to_owned(),
                 basis: basis::BLOCK_TYPE.to_owned(),
-                preview: Some(preview),
-                detail: ItemDetail::Reasoning {
-                    representation: crate::domain::ReasoningRepresentation::Full,
-                },
+                preview,
+                detail: ItemDetail::Reasoning { representation },
                 searchable: false,
                 linked_session_native_id: None,
             });
@@ -535,6 +533,21 @@ impl PiProjector {
             if is_human {
                 human_index = Some(index);
             }
+        }
+        if is_assistant && let Some(error_text) = error_message.as_deref() {
+            let preview = self.blob(error_text);
+            self.session_mut(seq).loop_mut(seq).push(ItemProjection {
+                seq,
+                record_seq: seq,
+                secondary_seqs: Vec::new(),
+                ts_ms,
+                semantic_role: semantic::RUNTIME_NOTICE.to_owned(),
+                basis: basis::API_ERROR_FLAG.to_owned(),
+                preview: Some(preview),
+                detail: ItemDetail::Message { has_images: false },
+                searchable: false,
+                linked_session_native_id: None,
+            });
         }
 
         // Whichever Item a person actually wrote: the message itself, or the
@@ -695,6 +708,19 @@ impl PiProjector {
 
     /// An entry whose payload is a summary standing in for dropped context.
     fn summary_entry(&mut self, seq: u64, value: &Value, ts_ms: Option<i64>) {
+        if self
+            .session_mut(seq)
+            .active_loop
+            .as_ref()
+            .is_some_and(|turn| {
+                matches!(
+                    turn.last_stop_reason.as_deref(),
+                    Some("stop" | "aborted" | "error")
+                )
+            })
+        {
+            self.session_mut(seq).close_loop();
+        }
         // Compaction includes a complete prompt/tool checkpoint in newer Pi
         // traces. It has the same declaration semantics as a system message.
         if let Some(system) = value.get("systemMessage") {
@@ -713,7 +739,7 @@ impl PiProjector {
             searchable: false,
             linked_session_native_id: None,
         };
-        self.session_mut(seq).loop_mut(seq).push(item);
+        self.session_mut(seq).push_runtime(item);
     }
 
     /// Context edits affect future provider input, not the historical message
@@ -754,7 +780,10 @@ impl PiProjector {
     fn custom_message(&mut self, seq: u64, value: &Value, ts_ms: Option<i64>) {
         let session = self.session_mut(seq);
         if session.active_loop.as_ref().is_some_and(|turn| {
-            matches!(turn.last_stop_reason.as_deref(), Some("stop" | "aborted"))
+            matches!(
+                turn.last_stop_reason.as_deref(),
+                Some("stop" | "aborted" | "error")
+            )
         }) {
             session.close_loop();
         }
@@ -775,13 +804,33 @@ impl PiProjector {
                 // sees them, so that is the channel they arrive on.
                 has_images: false,
             },
-            searchable: false,
+            searchable: semantic_role == semantic::SUBAGENT_REPORT,
             linked_session_native_id: None,
         };
         // A custom message can be delivered without starting a run. Keep idle
         // delivery at Session scope; subsequent Agent execution supplies its
         // own Loop evidence rather than extending a completed Loop.
         self.session_mut(seq).push_runtime(item);
+    }
+
+    fn standalone_usage(&mut self, seq: u64, value: &Value) {
+        let usage = value.get("usage").and_then(|usage| {
+            projection::normalized_usage(
+                usage.get("input").and_then(Value::as_u64),
+                usage.get("cacheRead").and_then(Value::as_u64),
+                usage.get("cacheWrite").and_then(Value::as_u64),
+                usage.get("output").and_then(Value::as_u64),
+                usage.get("reasoning").and_then(Value::as_u64),
+                false,
+            )
+        });
+        let session = self.session_mut(seq);
+        if let Some(turn) = session.active_loop.as_ref() {
+            let usage_loop = turn.start_seq;
+            session
+                .usage
+                .observe(string(value, "id"), usage_loop, usage);
+        }
     }
 
     /// A name a person gave the Session. Kept as a Session fact rather than a
@@ -803,12 +852,19 @@ impl PiProjector {
             session.model_provider = Some(provider);
         }
         if let Some(model) = model {
-            match session.active_loop.as_mut() {
-                Some(turn) => turn.model = Some(model),
-                // No Loop yet, and reaching for one here would open the very
-                // Loop this Record must not open. The model is held until the
-                // Loop it configures exists.
-                None => session.pending_model = Some(model),
+            // A model switch after a completed/aborted/failed response
+            // configures the next Loop and must not overwrite the finished one.
+            if session.active_loop.as_ref().is_some_and(|turn| {
+                matches!(
+                    turn.last_stop_reason.as_deref(),
+                    Some("stop" | "aborted" | "error")
+                )
+            }) {
+                session.close_loop();
+            }
+            session.pending_model = Some(model.clone());
+            if let Some(turn) = session.active_loop.as_mut() {
+                turn.model = Some(model);
             }
         }
     }
@@ -817,9 +873,17 @@ impl PiProjector {
         let effort = string(value, "thinkingLevel").map(str::to_owned);
         let session = self.session_mut(seq);
         if let Some(effort) = effort {
-            match session.active_loop.as_mut() {
-                Some(turn) => turn.effort = Some(effort),
-                None => session.pending_effort = Some(effort),
+            if session.active_loop.as_ref().is_some_and(|turn| {
+                matches!(
+                    turn.last_stop_reason.as_deref(),
+                    Some("stop" | "aborted" | "error")
+                )
+            }) {
+                session.close_loop();
+            }
+            session.pending_effort = Some(effort.clone());
+            if let Some(turn) = session.active_loop.as_mut() {
+                turn.effort = Some(effort);
             }
         }
     }
@@ -930,15 +994,27 @@ fn content_text(content: Option<&Value>) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-fn reasoning_text(message: &Value) -> Option<String> {
+fn reasoning_text(
+    message: &Value,
+) -> Option<(Option<String>, crate::domain::ReasoningRepresentation)> {
     let blocks = message.get("content")?.as_array()?;
-    let text = blocks
+    let thinking_blocks = blocks
         .iter()
         .filter(|block| string(block, "type") == Some("thinking"))
+        .collect::<Vec<_>>();
+    let text = thinking_blocks
+        .iter()
         .filter_map(|block| string(block, "thinking"))
+        .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
-    (!text.is_empty()).then_some(text)
+    if !text.is_empty() {
+        return Some((Some(text), crate::domain::ReasoningRepresentation::Full));
+    }
+    let has_signature = thinking_blocks
+        .iter()
+        .any(|block| string(block, "thinkingSignature").is_some_and(|sig| !sig.is_empty()));
+    has_signature.then_some((None, crate::domain::ReasoningRepresentation::Unavailable))
 }
 
 fn string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -1053,5 +1129,63 @@ mod tests {
         };
         assert_eq!(facts.truncated, Some(true));
         assert_eq!(facts.nonzero_exit, Some(false));
+    }
+
+    #[test]
+    fn model_change_after_completed_loop_does_not_overwrite_previous_loop_and_effort_persists() {
+        let mut projector = PiProjector::new(1024 * 1024);
+        let records = [
+            json!({"type":"session","id":"pi-switch"}),
+            json!({"type":"thinking_level_change","thinkingLevel":"high"}),
+            json!({"type":"message","message":{"role":"user","content":[{"type":"text","text":"loop 0"}]}}),
+            json!({"type":"message","message":{"role":"assistant","model":"gpt-6.2-sol","content":[{"type":"text","text":"done 0"}],"stopReason":"stop"}}),
+            json!({"type":"model_change","provider":"minimax-cn","modelId":"MiniMax-M4"}),
+            json!({"type":"message","message":{"role":"user","content":[{"type":"text","text":"loop 1"}]}}),
+            json!({"type":"message","message":{"role":"assistant","model":"MiniMax-M4","content":[{"type":"thinking","thinking":"","thinkingSignature":"enc-sig"},{"type":"thinking","thinking":""},{"type":"text","text":"done 1"}],"stopReason":"stop"}}),
+            json!({"type":"custom_message","customType":"subagent-complete","content":"finished"}),
+            json!({"type":"custom_message","customType":"agentnet-event","content":"ping"}),
+        ];
+        for (idx, rec) in records.iter().enumerate() {
+            projector.push(u64::try_from(idx + 1).expect("seq"), rec);
+        }
+        let sessions = projector.finish();
+        assert_eq!(sessions.len(), 1);
+        let s = &sessions[0];
+        assert_eq!(s.loops.len(), 2);
+        assert_eq!(
+            s.loops[0].model.as_ref().map(|m| m.id.as_str()),
+            Some("gpt-6.2-sol")
+        );
+        assert_eq!(
+            s.loops[0].model.as_ref().and_then(|m| m.effort.as_deref()),
+            Some("high")
+        );
+        assert_eq!(
+            s.loops[1].model.as_ref().map(|m| m.id.as_str()),
+            Some("MiniMax-M4")
+        );
+        assert_eq!(
+            s.loops[1].model.as_ref().and_then(|m| m.effort.as_deref()),
+            Some("high")
+        );
+        // Encrypted empty thinking blocks project as Unavailable (never bogus "\n" Full).
+        let reasoning = s.loops[1]
+            .items
+            .iter()
+            .find(|item| item.semantic_role == "agent.reasoning")
+            .expect("reasoning item");
+        assert!(reasoning.preview.is_none());
+        assert!(matches!(
+            reasoning.detail,
+            ItemDetail::Reasoning {
+                representation: crate::domain::ReasoningRepresentation::Unavailable
+            }
+        ));
+        let session_roles: Vec<&str> = s
+            .items
+            .iter()
+            .map(|item| item.semantic_role.as_str())
+            .collect();
+        assert_eq!(session_roles, ["subagent.report", "runtime.notice"]);
     }
 }
