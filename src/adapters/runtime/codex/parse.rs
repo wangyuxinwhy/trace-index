@@ -264,6 +264,15 @@ pub(super) fn collect_text<'a>(value: &'a Value, fragments: &mut Vec<&'a str>) {
     }
 }
 
+fn has_explicit_error_banner(fragments: &[&str]) -> bool {
+    fragments.iter().any(|text| {
+        text.starts_with("The exec runtime was replaced.")
+            || text.starts_with("Script failed\n")
+            || text.starts_with("aborted before dispatch")
+            || text.starts_with("aborted by user")
+    })
+}
+
 /// Parses the structured envelope Codex puts in front of exec output
 /// (`Chunk ID`, `Wall time`, `Process exited with code`, `Original token
 /// count`) into columns, so failures and durations are queryable without
@@ -323,7 +332,8 @@ pub(super) fn tool_output_facts(fragments: &[&str]) -> ToolOutputFacts {
         .then(|| exit_codes.iter().any(|code| *code != 0))
         .or_else(|| {
             (!reported_failures.is_empty()).then(|| reported_failures.iter().any(|failed| *failed))
-        });
+        })
+        .or_else(|| has_explicit_error_banner(fragments).then_some(true));
 
     let explicitly_truncated = fragments
         .iter()

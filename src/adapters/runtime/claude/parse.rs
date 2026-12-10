@@ -152,6 +152,16 @@ pub(super) fn user_authorship(
             basis: basis::META_FLAG,
         };
     }
+    if value
+        .get("isCompactSummary")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Authorship::Declared {
+            role: semantic::RUNTIME_COMPACTION,
+            basis: basis::NATIVE_SUBTYPE,
+        };
+    }
     // A subagent trace has no human channel at all: the opening message is the
     // task its launcher wrote, and everything after it is a tool result or a
     // runtime injection. Attributing any of it to a person would let templated
@@ -373,9 +383,18 @@ pub(super) fn tool_output_facts(value: &Value, is_error: Option<bool>) -> ToolOu
         output_tokens: result
             .and_then(|result| result.get("totalTokens"))
             .and_then(Value::as_u64),
-        truncated: result
-            .and_then(|result| result.get("truncated"))
-            .and_then(Value::as_bool),
+        truncated: result.and_then(|result| {
+            result
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .or_else(|| {
+                    result
+                        .get("persistedOutputPath")
+                        .and_then(Value::as_str)
+                        .filter(|path| !path.is_empty())
+                        .map(|_| true)
+                })
+        }),
     }
 }
 
@@ -384,8 +403,11 @@ pub(super) fn semantic_role_requires_loop(role: &str) -> bool {
         role,
         semantic::HUMAN_REQUEST
             | semantic::HUMAN_STEERING
+            | semantic::AGENT_REASONING
             | semantic::AGENT_COMMENTARY
             | semantic::AGENT_FINAL_ANSWER
+            | semantic::AGENT_TOOL_CALL
+            | semantic::AGENT_DELEGATION
     )
 }
 
@@ -402,10 +424,15 @@ pub(super) fn attachment_role(attachment_kind: &str) -> &'static str {
         "task_reminder"
         | "silent_turn_reminder"
         | "elapsed_time_reminder"
+        | "critical_system_reminder"
+        | "date"
         | "date_change"
+        | "remote_session_change"
         | "goal_status"
         | "read_truncation_notice"
         | "max_turns_reached" => semantic::RUNTIME_NOTICE,
+        "instructions" => semantic::RUNTIME_USER_INSTRUCTIONS,
+        "environment" | "session_context" => semantic::RUNTIME_ENV_CONTEXT,
         "total_tokens_reminder" => semantic::RUNTIME_BUDGET,
         "model" => semantic::RUNTIME_INTERNAL_CONTEXT,
         "queued_command" => semantic::RUNTIME_SLASH_COMMAND,
@@ -414,11 +441,11 @@ pub(super) fn attachment_role(attachment_kind: &str) -> &'static str {
         // the plan and post-compaction variants of the same thing.
         "file" | "compact_file_reference" | "plan_file_reference" => semantic::RUNTIME_FILE_CONTEXT,
         // A hook's own output, or the runtime reporting one did not complete.
-        // `hook_blocking_error` is the third member the distribution builds
-        // alongside these two; no Source here has produced one.
-        "hook_system_message" | "hook_success" | "hook_cancelled" | "hook_blocking_error" => {
-            semantic::RUNTIME_HOOK_OUTPUT
-        }
+        "hook_system_message"
+        | "hook_additional_context"
+        | "hook_success"
+        | "hook_cancelled"
+        | "hook_blocking_error" => semantic::RUNTIME_HOOK_OUTPUT,
         // `{allowedTools, model}`, emitted with a slash command's message set.
         "command_permissions" => semantic::RUNTIME_PERMISSIONS,
         // `{skills: [{name, path, content}]}` — the invoked skill's body, not
@@ -449,10 +476,11 @@ pub(super) fn attachment_role(attachment_kind: &str) -> &'static str {
 /// in its physical Record until a typed query need exists.
 pub(super) fn attachment_text(
     attachment: &Value,
+    rendered: Option<&Value>,
     attachment_kind: &str,
     semantic_role: &str,
 ) -> Option<String> {
-    for key in ["text", "prompt", "snippet", "reason", "message"] {
+    for key in ["text", "prompt", "snippet", "reason", "message", "banner"] {
         if let Some(text) = string(attachment, key).filter(|text| !text.is_empty()) {
             return Some(text.to_owned());
         }
@@ -464,12 +492,32 @@ pub(super) fn attachment_text(
     {
         return Some(text.to_owned());
     }
+    if let Some(text) = joined_nonempty_strings(attachment.get("content"), "\n\n") {
+        return Some(text);
+    }
     if let Some(text) = attachment
         .pointer("/content/file/content")
         .and_then(Value::as_str)
         .filter(|text| !text.is_empty())
     {
         return Some(text.to_owned());
+    }
+    if matches!(
+        attachment_kind,
+        "instructions" | "environment" | "session_context" | "date" | "remote_session_change"
+    ) {
+        let rendered = rendered
+            .or_else(|| attachment.get("rendered"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| string(entry, "content"))
+            .filter(|content| !content.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if !rendered.is_empty() {
+            return Some(rendered);
+        }
     }
     if attachment_kind == "invoked_skills" {
         let text = attachment

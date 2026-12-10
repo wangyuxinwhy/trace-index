@@ -672,3 +672,52 @@ fn user_shell_command_is_runtime_context_not_unknown() {
     );
     assert_eq!(role, semantic::RUNTIME_INTERNAL_CONTEXT);
 }
+
+#[test]
+fn codex_v2_subagent_activity_namespace_additional_tools_compacted_and_task_error() {
+    let mut projector = CodexProjector::new(4096);
+    let records = [
+        json!({"type":"session_meta","payload":{"id":"root-v2"}}),
+        json!({"type":"turn_context","payload":{"turn_id":"t1","model":"gpt-6.2-sol"}}),
+        json!({"type":"response_item","payload":{"type":"additional_tools","tools":[{"name":"exec"}]}}),
+        json!({"type":"response_item","payload":{"type":"function_call","namespace":"collaboration","name":"spawn_agent","call_id":"call-spawn","arguments":"{\"message\":\"check\"}"}}),
+        json!({"type":"response_item","payload":{"type":"function_call","namespace":"clock","name":"sleep","call_id":"call-sleep","arguments":"{\"ms\":10}"}}),
+        json!({"type":"event_msg","payload":{"type":"item_completed","item":{"type":"SubAgentActivity","id":"call-spawn","agent_thread_id":"child-uuid-1","agent_path":"/root/audit","kind":"started"}}}),
+        json!({"type":"compacted","payload":{"message":"","window_number":2,"replacement_history":[{"type":"compaction","id":"cmp_1"}]}}),
+        json!({"type":"event_msg","payload":{"type":"task_complete","error":{"message":"usage limit exceeded"}}}),
+    ];
+    for (idx, rec) in records.iter().enumerate() {
+        projector.push(u64::try_from(idx).expect("seq"), rec);
+    }
+    let sessions = projector.finish();
+    let turn = &sessions[0].loops[0];
+    assert_eq!(turn.outcome, Some(crate::domain::LoopOutcome::Failed));
+    let spawn = turn
+        .items
+        .iter()
+        .find(|item| item.semantic_role == semantic::AGENT_DELEGATION)
+        .expect("delegation item");
+    assert_eq!(
+        spawn.linked_session_native_id.as_deref(),
+        Some("child-uuid-1")
+    );
+    assert!(turn.items.iter().any(|item| matches!(
+        &item.detail,
+        crate::adapters::projection::ItemDetail::ToolCall { name: Some(n), .. } if n == "clock.sleep"
+    )));
+    assert!(
+        turn.items
+            .iter()
+            .any(|item| item.semantic_role == semantic::RUNTIME_TOOL_CATALOG)
+    );
+    assert!(
+        turn.items
+            .iter()
+            .any(|item| item.semantic_role == semantic::RUNTIME_COMPACTION)
+    );
+    assert!(
+        turn.items
+            .iter()
+            .any(|item| item.semantic_role == semantic::RUNTIME_NOTICE)
+    );
+}

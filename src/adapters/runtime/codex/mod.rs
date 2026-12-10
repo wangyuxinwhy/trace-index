@@ -285,6 +285,7 @@ impl LoopBuilder {
 
         let outcome = match self.status {
             "completed" => Some(crate::domain::LoopOutcome::Completed),
+            "failed" => Some(crate::domain::LoopOutcome::Failed),
             "aborted" if self.abort_reason.as_deref() == Some("error") => {
                 Some(crate::domain::LoopOutcome::Failed)
             }
@@ -579,6 +580,9 @@ impl CodexProjector {
             ("session_meta", _) => self.begin_session(seq, payload, ts_ms),
             ("turn_context", _) => self.begin_loop(seq, payload),
             ("response_item", Some("message")) => self.context_message(seq, payload, ts_ms),
+            ("response_item", Some("additional_tools")) => {
+                self.additional_tools(seq, payload, ts_ms);
+            }
             ("response_item", Some("agent_message")) => {
                 self.agent_message(seq, payload, ts_ms, basis::NATIVE_SUBTYPE);
             }
@@ -607,6 +611,7 @@ impl CodexProjector {
             ("event_msg", Some("item_completed")) => {
                 self.completed_user_message(seq, payload, ts_ms);
                 self.completed_command_execution(seq, payload, ts_ms);
+                self.completed_sub_agent_activity(seq, payload, ts_ms);
             }
             ("event_msg", Some("agent_message")) => self.ui_agent_message(seq, payload, ts_ms),
             // Usage belongs to the containing Loop, not the Item timeline.
@@ -868,12 +873,26 @@ impl CodexProjector {
         turn.end_seq = turn.end_seq.max(seq);
     }
 
-    fn task_complete(&mut self, seq: u64, payload: &Value, _ts_ms: Option<i64>) {
+    fn task_complete(&mut self, seq: u64, payload: &Value, ts_ms: Option<i64>) {
         let last_message_hash = string_at(payload, "last_agent_message")
             .map(|text| *blake3::hash(text.as_bytes()).as_bytes());
+        let error_text = payload
+            .get("error")
+            .filter(|value| !value.is_null())
+            .and_then(|err| {
+                string_at(err, "message")
+                    .or_else(|| err.as_str())
+                    .map(str::to_owned)
+                    .or_else(|| Some(err.to_string()))
+            });
+        let error_blob = error_text.as_deref().map(|text| self.blob(text));
         let session = self.session_mut(seq);
         let turn = session.loop_mut(seq);
-        turn.status = "completed";
+        turn.status = if error_text.is_some() {
+            "failed"
+        } else {
+            "completed"
+        };
         turn.end_record_seq = Some(seq);
         // A turn can abort and then complete: the runtime interrupts one
         // attempt and finishes the next inside the same turn_context
@@ -882,6 +901,20 @@ impl CodexProjector {
         turn.abort_reason = None;
         turn.end_seq = turn.end_seq.max(seq);
         turn.last_agent_message_hash = last_message_hash;
+        if let Some(preview) = error_blob {
+            turn.push_item(ItemProjection {
+                seq,
+                record_seq: seq,
+                secondary_seqs: Vec::new(),
+                ts_ms,
+                semantic_role: semantic::RUNTIME_NOTICE.to_owned(),
+                basis: basis::API_ERROR_FLAG.to_owned(),
+                preview: Some(preview),
+                detail: ItemDetail::Misc,
+                linked_session_native_id: None,
+                searchable: false,
+            });
+        }
         // Resolve the answer now: later records must not extend the
         // window in which a fallback match could be found.
         turn.resolve_final_answer();
@@ -1288,9 +1321,13 @@ impl CodexProjector {
         let call_id = string_at(payload, "call_id")
             .or_else(|| string_at(payload, "id"))
             .map_or_else(|| format!("seq-{seq}"), str::to_owned);
-        let name = string_at(payload, "name")
-            .map(str::to_owned)
-            .or_else(|| provider_tool_name(call_kind).map(str::to_owned));
+        let name = match (string_at(payload, "namespace"), string_at(payload, "name")) {
+            (Some(ns), Some(tool)) if !ns.is_empty() && !tool.is_empty() => {
+                Some(format!("{ns}.{tool}"))
+            }
+            (_, Some(tool)) => Some(tool.to_owned()),
+            _ => provider_tool_name(call_kind).map(str::to_owned),
+        };
         let raw_args = runtime_arguments(payload, call_kind);
         let parsed = raw_args
             .as_deref()
@@ -1303,7 +1340,10 @@ impl CodexProjector {
         let args = raw_args
             .as_deref()
             .and_then(|text| projection::complete_arguments(text, self.max_text_bytes));
-        let is_delegation = name.as_deref() == Some("spawn_agent");
+        let is_delegation = matches!(
+            name.as_deref(),
+            Some("spawn_agent" | "collaboration.spawn_agent")
+        );
         let preview = is_delegation
             .then(|| {
                 cmd.as_deref()
@@ -1503,6 +1543,91 @@ impl CodexProjector {
         }
     }
 
+    fn additional_tools(&mut self, seq: u64, payload: &Value, ts_ms: Option<i64>) {
+        let Some(tools) = payload.get("tools").and_then(Value::as_array) else {
+            return;
+        };
+        if tools.is_empty() {
+            return;
+        }
+        let summary = tools
+            .iter()
+            .filter_map(|tool| {
+                string_at(tool, "name")
+                    .or_else(|| tool.pointer("/function/name").and_then(Value::as_str))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let label = if summary.is_empty() {
+            format!("additional_tools ({})", tools.len())
+        } else {
+            format!("additional_tools: {summary}")
+        };
+        let preview = self.blob(&label);
+        self.session_mut(seq)
+            .loop_mut(seq)
+            .push_item(ItemProjection {
+                seq,
+                record_seq: seq,
+                secondary_seqs: Vec::new(),
+                ts_ms,
+                semantic_role: semantic::RUNTIME_TOOL_CATALOG.to_owned(),
+                basis: basis::NATIVE_SUBTYPE.to_owned(),
+                preview: Some(preview),
+                detail: ItemDetail::Misc,
+                linked_session_native_id: None,
+                searchable: false,
+            });
+    }
+
+    fn completed_sub_agent_activity(&mut self, seq: u64, payload: &Value, ts_ms: Option<i64>) {
+        let Some(item) = payload.get("item") else {
+            return;
+        };
+        if string_at(item, "type") != Some("SubAgentActivity") {
+            return;
+        }
+        let activity = string_at(item, "kind").unwrap_or("unknown").to_owned();
+        let linked_session_native_id = string_at(item, "agent_thread_id").map(str::to_owned);
+        if let (Some(agent_path), Some(thread_id)) = (
+            string_at(item, "agent_path"),
+            linked_session_native_id.as_ref(),
+        ) {
+            self.agent_thread_ids
+                .insert(agent_path.to_owned(), thread_id.clone());
+        }
+        if let (Some(call_id), Some(thread_id)) =
+            (string_at(item, "id"), linked_session_native_id.as_ref())
+        {
+            let max_text_bytes = self.max_text_bytes;
+            let turn = self.session_mut(seq).loop_mut(seq);
+            if let Some(call_index) = turn.calls.get(call_id).copied()
+                && turn.items[call_index].semantic_role == semantic::AGENT_DELEGATION
+                && turn.items[call_index].linked_session_native_id.is_none()
+            {
+                merge_spawn_end(
+                    &mut turn.items[call_index],
+                    seq,
+                    thread_id.clone(),
+                    max_text_bytes,
+                );
+            }
+        }
+        let projection = ItemProjection {
+            seq,
+            record_seq: seq,
+            secondary_seqs: Vec::new(),
+            ts_ms,
+            semantic_role: semantic::SUBAGENT_ACTIVITY.to_owned(),
+            basis: basis::NATIVE_SUBTYPE.to_owned(),
+            preview: Some(self.blob(&activity)),
+            detail: ItemDetail::Misc,
+            linked_session_native_id,
+            searchable: false,
+        };
+        self.session_mut(seq).loop_mut(seq).push_item(projection);
+    }
+
     fn sub_agent_activity(&mut self, seq: u64, payload: &Value, ts_ms: Option<i64>) {
         let activity = string_at(payload, "kind").unwrap_or("unknown").to_owned();
         let linked_session_native_id = string_at(payload, "agent_thread_id").map(str::to_owned);
@@ -1549,12 +1674,29 @@ impl CodexProjector {
     fn compaction(&mut self, seq: u64, payload: &Value, ts_ms: Option<i64>, _record_kind: &str) {
         // The replacement history is deliberately not expanded: those records
         // are copies of messages already indexed at their original positions.
-        // A compaction becomes a Semantic Item only when the Runtime publishes
-        // an actual summary. Bookkeeping-only compaction remains a Record.
-        let Some(summary) = string_at(payload, "summary")
+        // Paginated-mode `compacted` records carry encrypted compaction payloads
+        // with an empty `message`, so preserve the compaction boundary marker
+        // when `window_number` or a `type: "compaction"` history entry is present.
+        let summary_owned;
+        let summary = if let Some(text) = string_at(payload, "summary")
             .or_else(|| string_at(payload, "message"))
             .filter(|summary| !summary.is_empty())
-        else {
+        {
+            text
+        } else if let Some(window) = payload.get("window_number").and_then(Value::as_u64) {
+            summary_owned = format!("Compacted context window {window}");
+            &summary_owned
+        } else if payload
+            .get("replacement_history")
+            .and_then(Value::as_array)
+            .is_some_and(|history| {
+                history
+                    .iter()
+                    .any(|entry| string_at(entry, "type") == Some("compaction"))
+            })
+        {
+            "Compacted context window"
+        } else {
             return;
         };
         let item = ItemProjection {

@@ -187,13 +187,16 @@ impl LoopBuilder {
     }
 
     fn finish(self) -> LoopProjection {
+        let outcome = self.outcome.or_else(|| {
+            (self.ended && !self.aborted).then_some(crate::domain::LoopOutcome::Completed)
+        });
         LoopProjection {
             // `promptId` names a submission rather than the outer lifecycle,
             // so it is not a Runtime-native Loop identity.
             native_id: None,
             start_seq: self.start_seq,
             end_record_seq: self.end_record_seq,
-            outcome: self.outcome,
+            outcome,
             model: self.model.map(|id| crate::domain::Model {
                 id,
                 effort: self.effort,
@@ -680,8 +683,14 @@ impl ClaudeProjector {
         }
 
         let turn = self.session_mut(seq).loop_mut(seq);
-        if signals_end {
+        if is_api_error {
             turn.observed_end(seq, true);
+            turn.outcome = Some(crate::domain::LoopOutcome::Failed);
+        } else if signals_end {
+            turn.observed_end(seq, true);
+            if answer_index.is_some() {
+                turn.end_record_seq = Some(seq);
+            }
         } else if stop_reason.is_some() {
             // The provider said why it stopped and it was not an ending — it
             // went to call a tool, or ran out of output. If nothing follows,
@@ -689,7 +698,9 @@ impl ClaudeProjector {
             // same as no ending having been recorded.
             turn.observed_end(seq, false);
         }
-        turn.model = turn.model.take().or(model);
+        if model.as_deref() != Some("<synthetic>") {
+            turn.model = turn.model.take().or(model);
+        }
         turn.effort = turn.effort.take().or(effort);
         let usage_loop = turn.start_seq;
         if string(message, "model") != Some("<synthetic>") {
@@ -834,7 +845,8 @@ impl ClaudeProjector {
             return;
         }
         let role = attachment_role(attachment_kind);
-        let Some(text) = attachment_text(attachment, attachment_kind, role) else {
+        let Some(text) = attachment_text(attachment, value.get("rendered"), attachment_kind, role)
+        else {
             // Structured attachment fields remain available in the Record.
             // Do not serialize a Runtime-specific object into Semantic merely
             // to preserve data already present at its physical source.
@@ -872,6 +884,7 @@ impl ClaudeProjector {
             let turn = self.session_mut(seq).loop_mut(seq);
             turn.ended_at = ts_ms.or(turn.ended_at);
             turn.observed_end(seq, true);
+            turn.outcome = turn.outcome.or(Some(crate::domain::LoopOutcome::Completed));
             return;
         }
         self.emit(
@@ -957,6 +970,8 @@ impl ClaudeProjector {
         if let Some(&index) = turn_position
             .as_ref()
             .and_then(|position| session.by_turn_position.get(position))
+            && !session.loops[index].ended
+            && !session.loops[index].aborted
         {
             session.switch_to(index);
             return;
@@ -1211,5 +1226,47 @@ impl ClaudeProjector {
 
     fn blob(&self, text: &str) -> BoundedText {
         BoundedText::bounded(text, self.max_text_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::ClaudeProjector;
+    use crate::domain::LoopOutcome;
+
+    #[test]
+    fn subagent_opening_reasoning_attaches_to_loop_and_sets_completed_outcome() {
+        let mut projector = ClaudeProjector::new(4096);
+        let records = [
+            json!({"type":"user","sessionId":"parent-1","agentId":"child-1","isSidechain":true,"parentUuid":null,"message":{"role":"user","content":"do work"}}),
+            json!({"type":"attachment","sessionId":"parent-1","agentId":"child-1","attachment":{"type":"hook_additional_context","content":["AgentNet batch 0001"]}}),
+            json!({"type":"assistant","sessionId":"parent-1","agentId":"child-1","message":{"model":"claude-opus-5-5","stop_reason":"end_turn","content":[{"type":"thinking","thinking":"plan"}]}}),
+            json!({"type":"assistant","sessionId":"parent-1","agentId":"child-1","message":{"model":"claude-opus-5-5","stop_reason":"end_turn","content":[{"type":"text","text":"final result"}]}}),
+        ];
+        for (idx, rec) in records.iter().enumerate() {
+            projector.push(u64::try_from(idx + 1).expect("seq"), rec);
+        }
+        let sessions = projector.finish();
+        assert_eq!(sessions.len(), 1);
+        let s = &sessions[0];
+        // No orphan agent.* items in session.items
+        assert!(
+            !s.items
+                .iter()
+                .any(|item| item.semantic_role.starts_with("agent.")),
+            "unexpected orphan agent items: {:?}",
+            s.items
+        );
+        assert_eq!(s.loops.len(), 1);
+        assert_eq!(s.loops[0].outcome, Some(LoopOutcome::Completed));
+        assert_eq!(s.loops[0].end_record_seq, Some(4));
+        assert!(
+            s.items
+                .iter()
+                .chain(s.loops[0].items.iter())
+                .any(|item| item.semantic_role == "runtime.hook_output")
+        );
     }
 }
