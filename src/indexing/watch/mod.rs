@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use super::indexer::IndexOptions;
 use super::sync::{self, SyncRoot};
 use super::telemetry::NoopProgress;
-use crate::adapters::runtime::{antigravity, kimi};
+use crate::adapters::runtime::{antigravity, kimi, pi};
 use crate::storage::db::{Store, display_database_path};
 
 pub(crate) mod service;
@@ -682,6 +682,9 @@ impl PathFilter {
                 return false;
             }
         }
+        if path.ancestors().any(pi::swarm_dir) {
+            return pi::swarm_worker(path).is_some();
+        }
         if path.ancestors().any(kimi::session_dir) {
             return kimi::transcript(path).is_some_and(|locator| {
                 locator.wire
@@ -959,6 +962,25 @@ mod tests {
         assert!(!filter.accepts(&context));
         assert!(filter.accepts(&wire));
         assert!(filter.accepts(&dir.join("subagents/worker/context.jsonl")));
+    }
+
+    #[test]
+    fn pi_swarm_watch_accepts_workers_and_skips_board() {
+        let tmp = tempdir().unwrap();
+        let swarm = tmp
+            .path()
+            .join(".pi/agent/swarms/01a26310-fbd7-7433-a28b-8eb669df3cc8");
+        let workers = swarm.join("workers");
+        std::fs::create_dir_all(&workers).unwrap();
+        std::fs::write(swarm.join("board.jsonl"), "{\"seq\":1}\n").unwrap();
+        std::fs::write(swarm.join("state.json"), "{}\n").unwrap();
+        let worker = workers.join("neon.jsonl");
+        std::fs::write(&worker, "{\"type\":\"session\",\"id\":\"w1\"}\n").unwrap();
+
+        let filter = PathFilter::new(&tmp.path().join("index.sqlite"), &[], &BTreeSet::new());
+        assert!(filter.accepts(&worker));
+        assert!(!filter.accepts(&swarm.join("board.jsonl")));
+        assert!(!filter.accepts(&swarm.join("state.json")));
     }
 
     #[test]

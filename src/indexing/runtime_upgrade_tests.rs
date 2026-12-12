@@ -916,3 +916,100 @@ fn response_without_usage_keeps_its_first_loop_when_a_late_snapshot_arrives() {
         json!({"input":6,"output":5})
     );
 }
+
+#[test]
+fn pi_swarm_worker_resolves_delegated_from_parent_and_skips_board() {
+    use std::fs;
+
+    use crate::storage::db::Store;
+
+    let traces = tempdir().expect("traces");
+    let sessions_dir = traces.path().join(".pi/agent/sessions/proj");
+    let swarm_dir = traces
+        .path()
+        .join(".pi/agent/swarms/01a26310-fbd7-7433-a28b-8eb669df3cc8");
+    let workers_dir = swarm_dir.join("workers");
+    fs::create_dir_all(&sessions_dir).expect("create sessions dir");
+    fs::create_dir_all(&workers_dir).expect("create workers dir");
+
+    let parent = sessions_dir.join("2026-12-12_01a26310.jsonl");
+    let worker = workers_dir.join("neon.jsonl");
+    let board = swarm_dir.join("board.jsonl");
+    fs::write(
+        &board,
+        "{\"seq\":1,\"author\":\"coordinator\",\"text\":\"go\"}\n",
+    )
+    .expect("write board");
+    fs::write(swarm_dir.join("state.json"), "{\"status\":\"running\"}\n").expect("write state");
+
+    write_jsonl(
+        &parent,
+        &[
+            json!({"type":"session","version":3,"id":"01a26310-fbd7-7433-a28b-8eb669df3cc8","timestamp":"2026-12-12T04:00:00Z","cwd":"/repo"}),
+            json!({"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-12T04:00:01Z","message":{"role":"user","content":"run swarm"}}),
+            json!({"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-12T04:00:02Z","message":{"role":"assistant","model":"m","stopReason":"toolUse","content":[
+                {"type":"toolCall","id":"c1","name":"swarm","arguments":{"action":"add","name":"neon","brief":"Audit UI"}},
+                {"type":"toolCall","id":"c2","name":"subagent","arguments":{"command":"spawn","prompt":"Check tests"}}
+            ]}}),
+            json!({"type":"message","id":"t1","parentId":"a1","timestamp":"2026-12-12T04:00:03Z","message":{"role":"toolResult","toolCallId":"c1","toolName":"swarm","content":[{"type":"text","text":"added neon"}]}}),
+            json!({"type":"message","id":"t2","parentId":"t1","timestamp":"2026-12-12T04:00:04Z","message":{"role":"toolResult","toolCallId":"c2","toolName":"subagent","content":[{"type":"text","text":"spawned"}]}}),
+            json!({"type":"custom_message","id":"w1","parentId":"t2","timestamp":"2026-12-12T04:00:05Z","customType":"pi-swarm-wake","content":"neon finished"}),
+            json!({"type":"message","id":"a2","parentId":"w1","timestamp":"2026-12-12T04:00:06Z","message":{"role":"assistant","model":"m","stopReason":"stop","content":[{"type":"text","text":"all done"}]}}),
+        ],
+    );
+    write_jsonl(
+        &worker,
+        &[
+            json!({"type":"session","version":3,"id":"01a2687c-e055-77b2-861e-28e821f11707","timestamp":"2026-12-12T04:00:02Z","cwd":"/repo"}),
+            json!({"type":"message","id":"wu1","parentId":null,"timestamp":"2026-12-12T04:00:03Z","message":{"role":"user","content":"Audit UI"}}),
+            json!({"type":"message","id":"wa1","parentId":"wu1","timestamp":"2026-12-12T04:00:04Z","message":{"role":"assistant","model":"m","stopReason":"stop","content":[{"type":"text","text":"UI looks clean"}]}}),
+        ],
+    );
+
+    let db_dir = tempdir().expect("db dir");
+    let mut store = Store::open(&db_dir.path().join("index.sqlite")).expect("open store");
+    let report = index_paths(
+        &mut store,
+        &[
+            traces.path().join(".pi/agent/sessions"),
+            traces.path().join(".pi/agent/swarms"),
+        ],
+        &options(false),
+    )
+    .expect("index pi sessions and swarms");
+    assert_eq!(report.failed_files, 0);
+    assert_eq!(count(store.connection(), "sources"), 2);
+    assert_eq!(count(store.connection(), "sessions"), 2);
+
+    let (worker_name, parent_native_id, witness_pos): (String, String, i64) = store
+        .connection()
+        .query_row(
+            "SELECT c.name, p.native_id, r.source_position
+               FROM sessions c
+               JOIN sessions p ON p.session_id = json_extract(c.delegated_from, '$.session_id')
+               JOIN records r ON r.record_id = json_extract(c.delegated_from, '$.record_id')
+              WHERE c.native_id = '01a2687c-e055-77b2-861e-28e821f11707'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("worker must join parent via delegated_from");
+    assert_eq!(worker_name, "neon");
+    assert_eq!(parent_native_id, "01a26310-fbd7-7433-a28b-8eb669df3cc8");
+    assert_eq!(witness_pos, 0);
+
+    let (delegations, notices, unknowns): (i64, i64, i64) = store
+        .connection()
+        .query_row(
+            "SELECT
+                SUM(CASE WHEN json_extract(i.semantic, '$.role') = 'agent.delegation' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN json_extract(i.semantic, '$.role') = 'runtime.notice' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN json_extract(i.semantic, '$.role') = 'runtime.unknown' THEN 1 ELSE 0 END)
+               FROM items i
+               JOIN sessions s USING(session_id)
+              WHERE s.native_id = '01a26310-fbd7-7433-a28b-8eb669df3cc8'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("parent semantic counts");
+    assert_eq!((delegations, notices, unknowns), (2, 1, 0));
+}

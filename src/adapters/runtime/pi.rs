@@ -25,6 +25,9 @@
 //! no reply could belong to it. They remain Records and configure the next
 //! real Loop instead.
 
+use std::ffi::OsStr;
+use std::path::Path;
+
 use serde_json::Value;
 
 use crate::adapters::projection::{
@@ -151,6 +154,8 @@ struct SessionBuilder {
     started_at: Option<i64>,
     cwd: Option<String>,
     forked_from_locator: Option<String>,
+    delegated_from_native_id: Option<String>,
+    delegated_from_record_seq: Option<u64>,
     title: Option<String>,
     model_provider: Option<String>,
     loops: Vec<LoopProjection>,
@@ -181,6 +186,8 @@ impl SessionBuilder {
             started_at: None,
             cwd: None,
             forked_from_locator: None,
+            delegated_from_native_id: None,
+            delegated_from_record_seq: None,
             title: None,
             model_provider: None,
             loops: Vec::new(),
@@ -272,8 +279,8 @@ impl SessionBuilder {
             forked_from_record_seq: self.forked_from_locator.as_ref().map(|_| self.start_seq),
             forked_from_native_id: None,
             forked_from_locator: self.forked_from_locator,
-            delegated_from_native_id: None,
-            delegated_from_record_seq: None,
+            delegated_from_native_id: self.delegated_from_native_id,
+            delegated_from_record_seq: self.delegated_from_record_seq,
             title: self.title,
             items: self.items,
             loops: self.loops,
@@ -284,15 +291,25 @@ impl SessionBuilder {
 #[derive(Debug)]
 pub(crate) struct PiProjector {
     max_text_bytes: usize,
+    swarm_worker: Option<SwarmWorkerLocator>,
     sessions: Vec<SessionProjection>,
     session: Option<SessionBuilder>,
     next_session_ordinal: u32,
 }
 
 impl PiProjector {
+    #[cfg(test)]
     pub(crate) fn new(max_text_bytes: usize) -> Self {
+        Self::with_swarm_worker(max_text_bytes, None)
+    }
+
+    pub(crate) fn with_swarm_worker(
+        max_text_bytes: usize,
+        swarm_worker: Option<SwarmWorkerLocator>,
+    ) -> Self {
         Self {
             max_text_bytes,
+            swarm_worker,
             sessions: Vec::new(),
             session: None,
             next_session_ordinal: 0,
@@ -359,6 +376,11 @@ impl PiProjector {
         session.started_at = ts_ms;
         session.cwd = string(value, "cwd").map(str::to_owned);
         session.forked_from_locator = string(value, "parentSession").map(str::to_owned);
+        if let Some(locator) = self.swarm_worker.as_ref() {
+            session.delegated_from_native_id = Some(locator.parent_session_id.clone());
+            session.delegated_from_record_seq = Some(seq);
+            session.title = Some(locator.worker_name.clone());
+        }
         self.session = Some(session);
     }
 
@@ -585,15 +607,23 @@ impl PiProjector {
         }
 
         for call in tool_calls {
+            let delegation = delegation_preview(&call.name, &call.arguments);
+            let is_delegation = delegation.is_some();
+            let preview = delegation.map(|text| self.blob(&text));
             let args = projection::complete_arguments(&call.arguments, self.max_text_bytes);
             self.session_mut(seq).loop_mut(seq).push(ItemProjection {
                 seq,
                 record_seq: seq,
                 secondary_seqs: Vec::new(),
                 ts_ms,
-                semantic_role: semantic::AGENT_TOOL_CALL.to_owned(),
+                semantic_role: if is_delegation {
+                    semantic::AGENT_DELEGATION
+                } else {
+                    semantic::AGENT_TOOL_CALL
+                }
+                .to_owned(),
                 basis: basis::RECORD_KIND.to_owned(),
-                preview: None,
+                preview,
                 detail: ItemDetail::ToolCall {
                     call_id: call.id,
                     cmd_lang: (call.name == PI_SHELL_TOOL)
@@ -607,7 +637,7 @@ impl PiProjector {
                     args,
                     syntax: None,
                 },
-                searchable: false,
+                searchable: is_delegation,
                 linked_session_native_id: None,
             });
         }
@@ -934,6 +964,67 @@ struct PiToolCall {
 /// would have recorded the wrong language.
 const PI_SHELL_TOOL: &str = "bash";
 
+/// Parent-session identity and worker role parsed from a `@naivezip/pi-swarm`
+/// worker transcript path (`.../swarms/<parent_session_id>/workers/<name>.jsonl`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SwarmWorkerLocator {
+    pub(crate) parent_session_id: String,
+    pub(crate) worker_name: String,
+}
+
+/// Returns `true` when `dir` is a Pi Swarm instance directory
+/// (`.../swarms/<session_id>` holding `workers/`, `state.json`, or `board.jsonl`).
+pub(crate) fn swarm_dir(dir: &Path) -> bool {
+    dir.file_name().is_some()
+        && dir
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(OsStr::to_str)
+            == Some("swarms")
+        && (dir.join("workers").is_dir()
+            || dir.join("state.json").is_file()
+            || dir.join("board.jsonl").is_file())
+}
+
+/// Parses parent session identity and worker name from a Pi Swarm worker
+/// transcript locator (`.../swarms/<parent_session_id>/workers/<name>.jsonl`).
+pub(crate) fn swarm_worker(path: &Path) -> Option<SwarmWorkerLocator> {
+    if !path
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+    {
+        return None;
+    }
+    let worker_name = path
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .filter(|name| !name.is_empty())?
+        .to_owned();
+    let workers_dir = path.parent()?;
+    if workers_dir.file_name().and_then(OsStr::to_str) != Some("workers") {
+        return None;
+    }
+    let swarm_root = workers_dir.parent()?;
+    let parent_session_id = swarm_root
+        .file_name()
+        .and_then(OsStr::to_str)
+        .filter(|id| !id.is_empty())?
+        .to_owned();
+    if swarm_root
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(OsStr::to_str)
+        != Some("swarms")
+    {
+        return None;
+    }
+    Some(SwarmWorkerLocator {
+        parent_session_id,
+        worker_name,
+    })
+}
+
 fn collect_tool_calls(message: &Value) -> Vec<PiToolCall> {
     message
         .get("content")
@@ -1015,6 +1106,29 @@ fn reasoning_text(
         .iter()
         .any(|block| string(block, "thinkingSignature").is_some_and(|sig| !sig.is_empty()));
     has_signature.then_some((None, crate::domain::ReasoningRepresentation::Unavailable))
+}
+
+fn delegation_preview(tool_name: &str, raw_args: &str) -> Option<String> {
+    if !matches!(tool_name, "swarm" | "subagent") {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(raw_args).ok()?;
+    match tool_name {
+        "swarm" if string(&parsed, "action") == Some("add") => Some(
+            string(&parsed, "brief")
+                .filter(|text| !text.is_empty())
+                .unwrap_or(raw_args)
+                .to_owned(),
+        ),
+        "subagent" if matches!(string(&parsed, "command"), Some("spawn" | "run")) => Some(
+            string(&parsed, "prompt")
+                .or_else(|| string(&parsed, "task"))
+                .filter(|text| !text.is_empty())
+                .unwrap_or(raw_args)
+                .to_owned(),
+        ),
+        _ => None,
+    }
 }
 
 fn string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
@@ -1187,5 +1301,80 @@ mod tests {
             .map(|item| item.semantic_role.as_str())
             .collect();
         assert_eq!(session_roles, ["subagent.report", "runtime.notice"]);
+    }
+
+    #[test]
+    fn pi_swarm_worker_path_links_parent_and_delegations_and_maps_swarm_wake() {
+        use std::path::Path;
+
+        let worker_path = Path::new(
+            "/tmp/.pi/agent/swarms/01a26310-fbd7-7433-a28b-8eb669df3cc8/workers/neon.jsonl",
+        );
+        let locator = super::swarm_worker(worker_path).expect("swarm worker locator");
+        assert_eq!(
+            locator.parent_session_id,
+            "01a26310-fbd7-7433-a28b-8eb669df3cc8"
+        );
+        assert_eq!(locator.worker_name, "neon");
+        assert!(
+            super::swarm_worker(Path::new(
+                "/tmp/.pi/agent/swarms/01a26310-fbd7-7433-a28b-8eb669df3cc8/board.jsonl"
+            ))
+            .is_none()
+        );
+
+        let mut worker = PiProjector::with_swarm_worker(4096, Some(locator));
+        worker.push(
+            1,
+            &json!({"type":"session","version":3,"id":"worker-uuid-1","cwd":"/tmp/ws"}),
+        );
+        let worker_sessions = worker.finish();
+        assert_eq!(worker_sessions.len(), 1);
+        assert_eq!(
+            worker_sessions[0].delegated_from_native_id.as_deref(),
+            Some("01a26310-fbd7-7433-a28b-8eb669df3cc8")
+        );
+        assert_eq!(worker_sessions[0].delegated_from_record_seq, Some(1));
+        assert_eq!(worker_sessions[0].title.as_deref(), Some("neon"));
+
+        let mut parent = PiProjector::new(4096);
+        let records = [
+            json!({"type":"session","version":3,"id":"01a26310-fbd7-7433-a28b-8eb669df3cc8"}),
+            json!({"type":"message","message":{"role":"user","content":[{"type":"text","text":"run swarm"}]}}),
+            json!({
+                "type":"message",
+                "message":{
+                    "role":"assistant",
+                    "content":[
+                        {"type":"toolCall","id":"c1","name":"swarm","arguments":{"action":"add","name":"neon","brief":"build prototype"}},
+                        {"type":"toolCall","id":"c2","name":"swarm","arguments":{"action":"status"}},
+                        {"type":"toolCall","id":"c3","name":"subagent","arguments":{"command":"spawn","prompt":"audit file"}},
+                        {"type":"toolCall","id":"c4","name":"subagent","arguments":{"command":"wait"}}
+                    ],
+                    "stopReason":"toolUse"
+                }
+            }),
+            json!({"type":"custom_message","customType":"pi-swarm-wake","content":"[swarm wake] #4 from neon"}),
+        ];
+        for (idx, rec) in records.iter().enumerate() {
+            parent.push(u64::try_from(idx + 1).expect("seq"), rec);
+        }
+        let parent_sessions = parent.finish();
+        let roles: Vec<&str> = parent_sessions[0].loops[0]
+            .items
+            .iter()
+            .map(|item| item.semantic_role.as_str())
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                "human.request",
+                "agent.delegation",
+                "agent.tool_call",
+                "agent.delegation",
+                "agent.tool_call",
+                "runtime.notice",
+            ]
+        );
     }
 }

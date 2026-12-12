@@ -9,7 +9,7 @@ use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result, bail};
 
-use crate::adapters::runtime::{antigravity, kimi};
+use crate::adapters::runtime::{antigravity, kimi, pi};
 
 pub(crate) const READ_BUFFER_BYTES: usize = 64 * 1024;
 const DECOMPRESS_BUFFER_BYTES: usize = 256 * 1024;
@@ -111,6 +111,24 @@ fn collect_canonical_dir(dir: &Path, files: &mut BTreeSet<PathBuf>) -> Result<()
         }
         return Ok(());
     }
+    // Pi Swarm directories hold `board.jsonl`, `state.json`, and `plan.json`
+    // beside `workers/*.jsonl`. Only the per-worker Pi transcripts are trace
+    // sources.
+    if pi::swarm_dir(dir) {
+        let workers = dir.join("workers");
+        if fs::symlink_metadata(&workers).is_ok_and(|meta| meta.is_dir()) {
+            for entry in fs::read_dir(&workers)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    let child = workers.join(entry.file_name());
+                    if pi::swarm_worker(&child).is_some() {
+                        files.insert(child);
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
     // Antigravity conversation directories hold thousands of per-step artifact
     // subdirectories under `.system_generated/steps/`. Only the two consolidated
     // transcripts in `.system_generated/logs/` are valid index inputs.
@@ -206,7 +224,9 @@ pub(crate) fn is_trace_file(path: &Path) -> bool {
         .extension()
         .is_some_and(|extension| extension == "jsonl")
         || is_compressed(path);
-    candidate && (!path.ancestors().any(kimi::session_dir) || kimi::transcript(path).is_some())
+    candidate
+        && (!path.ancestors().any(kimi::session_dir) || kimi::transcript(path).is_some())
+        && (!path.ancestors().any(pi::swarm_dir) || pi::swarm_worker(path).is_some())
 }
 
 pub(crate) fn is_compressed(path: &Path) -> bool {
@@ -746,6 +766,46 @@ mod tests {
 
         let discovered = discover_jsonl_files(&[brain]).expect("discover");
         assert_eq!(discovered, vec![full.canonicalize().expect("canonical")]);
+    }
+
+    #[test]
+    fn pi_swarm_discovery_collects_workers_and_skips_board_and_state() {
+        let root = tempdir().expect("tempdir");
+        let swarms = root.path().join(".pi/agent/swarms");
+        let swarm = swarms.join("01a26310-fbd7-7433-a28b-8eb669df3cc8");
+        let workers = swarm.join("workers");
+        fs::create_dir_all(&workers).expect("create workers dir");
+
+        let board = swarm.join("board.jsonl");
+        let state = swarm.join("state.json");
+        let plan = swarm.join("plan.json");
+        let neon = workers.join("neon.jsonl");
+        let carbon = workers.join("carbon.jsonl");
+        fs::write(&board, "{\"seq\":1}\n").expect("write board");
+        fs::write(&state, "{}\n").expect("write state");
+        fs::write(&plan, "{}\n").expect("write plan");
+        fs::write(&neon, "{\"type\":\"session\",\"id\":\"w-neon\"}\n").expect("write neon");
+        fs::write(&carbon, "{\"type\":\"session\",\"id\":\"w-carbon\"}\n").expect("write carbon");
+
+        let mut expected = vec![
+            carbon.canonicalize().expect("canonical carbon"),
+            neon.canonicalize().expect("canonical neon"),
+        ];
+        expected.sort();
+
+        assert_eq!(
+            discover_jsonl_files(&[swarms]).expect("discover swarms root"),
+            expected
+        );
+        assert_eq!(
+            discover_jsonl_files(&[swarm]).expect("discover single swarm dir"),
+            expected
+        );
+        assert!(
+            discover_jsonl_files(&[board])
+                .expect("discover board file")
+                .is_empty()
+        );
     }
 
     #[test]

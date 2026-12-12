@@ -299,6 +299,7 @@ pub(crate) static PI_CUSTOM_MESSAGE_TYPES: &[(&str, &str)] = &[
     ("agents-wake", RUNTIME_NOTICE),
     ("monitor-event", RUNTIME_NOTICE),
     ("bg-monitor", RUNTIME_NOTICE),
+    ("pi-swarm-wake", RUNTIME_NOTICE),
     ("web-search-content-ready", RUNTIME_NOTICE),
     ("agents-work-status", RUNTIME_STATE),
     ("agents-work-check", RUNTIME_STATE),

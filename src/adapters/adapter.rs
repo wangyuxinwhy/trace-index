@@ -11,7 +11,7 @@ use super::runtime::claude::ClaudeProjector;
 use super::runtime::codex::CodexProjector;
 use super::runtime::dsh::{self, DshProjector};
 use super::runtime::kimi::{self, KimiProjector};
-use super::runtime::pi::PiProjector;
+use super::runtime::pi::{self, PiProjector};
 use super::runtime::traex::{self, TraexProjector};
 use super::runtime::workbuddy::{self, WorkbuddyProjector};
 
@@ -38,8 +38,8 @@ impl AdapterKind {
     /// Runtimes.
     pub(crate) const fn projection_revision(self) -> u32 {
         match self {
-            Self::Antigravity => 3,
-            Self::Codex | Self::Pi | Self::Claude => 2,
+            Self::Antigravity | Self::Pi => 3,
+            Self::Codex | Self::Claude => 2,
             Self::Dsh | Self::Traex | Self::Workbuddy | Self::Kimi => 1,
         }
     }
@@ -190,7 +190,10 @@ impl Projector {
     pub(crate) fn new(adapter: AdapterKind, max_text_bytes: usize, path: &Path) -> Result<Self> {
         Ok(match adapter {
             AdapterKind::Codex => Self::Codex(Box::new(CodexProjector::new(max_text_bytes))),
-            AdapterKind::Pi => Self::Pi(Box::new(PiProjector::new(max_text_bytes))),
+            AdapterKind::Pi => Self::Pi(Box::new(PiProjector::with_swarm_worker(
+                max_text_bytes,
+                pi::swarm_worker(path),
+            ))),
             AdapterKind::Dsh => Self::Dsh(Box::new(DshProjector::new(max_text_bytes))),
             AdapterKind::Claude => Self::Claude(Box::new(ClaudeProjector::new(max_text_bytes))),
             AdapterKind::Antigravity => {
