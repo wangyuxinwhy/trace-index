@@ -730,6 +730,7 @@ fn discover_standard_roots(context: &ResolutionContext) -> Result<Vec<FileRootCo
     Ok([
         ("codex", home.join(".codex/sessions")),
         ("pi", home.join(".pi/agent/sessions")),
+        ("pi-swarms", home.join(".pi/agent/swarms")),
         ("dsh", home.join(".dsh/sessions")),
         ("claude", home.join(".claude/projects")),
         ("antigravity", home.join(".gemini/antigravity-cli/brain")),
@@ -1200,5 +1201,24 @@ path = "sessions"
             .expect("CLI values must suppress invalid lower-priority values");
         assert_eq!(loaded.effective.config_file.origin.kind, OriginKind::Cli);
         assert_eq!(loaded.effective.database.origin.kind, OriginKind::Cli);
+    }
+
+    #[test]
+    fn discover_standard_roots_includes_pi_swarms_when_present() {
+        let directory = tempdir().expect("temporary directory");
+        let ctx = context(directory.path());
+        let home = ctx.home.as_ref().expect("test home");
+        let sessions = home.join(".pi/agent/sessions");
+        let swarms = home.join(".pi/agent/swarms");
+        fs::create_dir_all(&sessions).expect("create sessions");
+        fs::create_dir_all(&swarms).expect("create swarms");
+
+        let roots = super::discover_standard_roots(&ctx).expect("discover standard roots");
+        let labels_and_paths: Vec<(&str, &Path)> = roots
+            .iter()
+            .map(|r| (r.label.as_deref().unwrap_or(""), r.path.as_path()))
+            .collect();
+        assert!(labels_and_paths.contains(&("pi", sessions.as_path())));
+        assert!(labels_and_paths.contains(&("pi-swarms", swarms.as_path())));
     }
 }
