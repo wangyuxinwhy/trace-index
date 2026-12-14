@@ -143,6 +143,8 @@ fn configured_roots(loaded: &LoadedConfig) -> Vec<SyncRoot> {
         .map(|root| SyncRoot {
             label: root.label.clone(),
             path: root.path.clone(),
+            converter: root.converter.clone(),
+            include_base: None,
         })
         .collect()
 }
@@ -165,6 +167,8 @@ fn explicit_roots(
         .map(|(index, path)| SyncRoot {
             label: Some(format!("argument-{}", index + 1)),
             path,
+            converter: None,
+            include_base: None,
         })
         .collect())
 }

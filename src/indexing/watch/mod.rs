@@ -19,6 +19,7 @@ use anyhow::{Context, Result, bail};
 use notify::{Event, EventKind, RecursiveMode, Watcher as _};
 use serde::{Deserialize, Serialize};
 
+use super::converter::{self, RootConverterConfig};
 use super::indexer::IndexOptions;
 use super::sync::{self, SyncRoot};
 use super::telemetry::NoopProgress;
@@ -338,10 +339,11 @@ fn run_watch_with_lock(
         runtime.sync_batch(canonical_roots, "initial_sync");
     }
 
-    let filter = PathFilter::new(
+    let filter = PathFilter::with_converters(
         &config.database_path,
         &watch_plan.directory_roots,
         &watch_plan.exact_files,
+        canonical_roots,
     );
     runtime.run_event_loop(rx, &filter, stop);
 
@@ -437,8 +439,11 @@ impl WatchRuntime<'_> {
                 let existing: Vec<SyncRoot> = batch
                     .paths
                     .into_iter()
-                    .filter(|path| path.is_file())
-                    .map(|path| SyncRoot { label: None, path })
+                    .filter(|path| {
+                        fs::symlink_metadata(path)
+                            .is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
+                    })
+                    .map(|path| target_sync_root(path, self.canonical_roots))
                     .collect();
                 if !existing.is_empty() {
                     self.sync_batch(&existing, "event_sync");
@@ -583,6 +588,8 @@ fn canonicalize_roots(roots: &[SyncRoot]) -> Result<Vec<SyncRoot>> {
             Ok(SyncRoot {
                 label: root.label.clone(),
                 path: canonical,
+                converter: root.converter.clone(),
+                include_base: root.include_base.clone(),
             })
         })
         .collect()
@@ -622,44 +629,141 @@ fn build_watch_plan(roots: &[SyncRoot]) -> Result<WatchPlan> {
     })
 }
 
+fn target_sync_root(path: PathBuf, canonical_roots: &[SyncRoot]) -> SyncRoot {
+    let matched = canonical_roots
+        .iter()
+        .filter(|root| root.converter.is_some())
+        .filter(|root| {
+            path == root.path
+                || (root.path.is_dir()
+                    && path.starts_with(&root.path)
+                    && root
+                        .converter
+                        .as_ref()
+                        .is_some_and(|conv| conv.matches_path(&root.path, &path)))
+        })
+        .max_by_key(|root| root.path.as_os_str().len());
+    match matched {
+        Some(root) => SyncRoot {
+            label: root.label.clone(),
+            path,
+            converter: root.converter.clone(),
+            include_base: root.path.is_dir().then(|| root.path.clone()),
+        },
+        None => SyncRoot {
+            label: None,
+            path,
+            converter: None,
+            include_base: None,
+        },
+    }
+}
+
+fn resolve_db_exclusion_paths(database_path: &Path) -> Vec<PathBuf> {
+    let mut bases = vec![database_path.to_path_buf()];
+    if let Ok(canonical) = database_path.canonicalize() {
+        bases.push(canonical);
+    } else if let (Some(parent), Some(name)) = (database_path.parent(), database_path.file_name())
+        && let Ok(canonical_parent) = parent.canonicalize()
+    {
+        bases.push(canonical_parent.join(name));
+    }
+    bases.sort();
+    bases.dedup();
+    bases
+}
+
 struct PathFilter {
     excluded: BTreeSet<PathBuf>,
+    excluded_dirs: Vec<PathBuf>,
     directory_roots: Vec<PathBuf>,
     exact_files: BTreeSet<PathBuf>,
+    converter_roots: Vec<(PathBuf, RootConverterConfig)>,
 }
 
 impl PathFilter {
+    #[cfg(test)]
     fn new(
         database_path: &Path,
         directory_roots: &[PathBuf],
         exact_files: &BTreeSet<PathBuf>,
     ) -> Self {
+        Self::with_converters(database_path, directory_roots, exact_files, &[])
+    }
+
+    fn with_converters(
+        database_path: &Path,
+        directory_roots: &[PathBuf],
+        exact_files: &BTreeSet<PathBuf>,
+        roots: &[SyncRoot],
+    ) -> Self {
         let mut excluded = BTreeSet::new();
-        let canonical_db = database_path
-            .canonicalize()
-            .unwrap_or_else(|_| database_path.to_path_buf());
-        for suffix in [
-            "",
-            "-wal",
-            "-shm",
-            ".watch.lock",
-            ".watch.json",
-            ".watch.json.tmp",
-        ] {
-            let mut os = canonical_db.as_os_str().to_os_string();
-            os.push(suffix);
-            excluded.insert(PathBuf::from(os));
+        let mut excluded_dirs = Vec::new();
+        for base_db in resolve_db_exclusion_paths(database_path) {
+            for suffix in [
+                "",
+                "-wal",
+                "-shm",
+                ".watch.lock",
+                ".watch.json",
+                ".watch.json.tmp",
+            ] {
+                let mut os = base_db.as_os_str().to_os_string();
+                os.push(suffix);
+                excluded.insert(PathBuf::from(os));
+            }
+            excluded_dirs.push(converter::converted_dir_path(&base_db));
         }
+        let converter_roots = roots
+            .iter()
+            .filter_map(|root| {
+                root.converter
+                    .as_ref()
+                    .map(|conv| (root.path.clone(), conv.clone()))
+            })
+            .collect();
         Self {
             excluded,
+            excluded_dirs,
             directory_roots: directory_roots.to_vec(),
             exact_files: exact_files.clone(),
+            converter_roots,
         }
     }
 
     fn accepts(&self, path: &Path) -> bool {
-        if self.excluded.contains(path) {
+        if self.excluded.contains(path)
+            || self.excluded_dirs.iter().any(|dir| path.starts_with(dir))
+        {
             return false;
+        }
+        // Files under a converter root are governed exclusively by that root's
+        // `include` patterns (and never fall through to native `.jsonl` indexing
+        // or follow symlinks outside the root).
+        if let Some((root_path, conv)) = self
+            .converter_roots
+            .iter()
+            .filter(|(root_path, _)| {
+                if root_path.is_file() {
+                    path == root_path
+                        || path
+                            .canonicalize()
+                            .ok()
+                            .is_some_and(|canonical| canonical == *root_path)
+                } else {
+                    path.starts_with(root_path)
+                }
+            })
+            .max_by_key(|(root_path, _)| root_path.as_os_str().len())
+        {
+            if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                return false;
+            }
+            return if root_path.is_file() {
+                true
+            } else {
+                conv.matches_path(root_path, path)
+            };
         }
         if !is_trace_extension(path) {
             return false;
@@ -707,7 +811,13 @@ impl PathFilter {
 }
 
 fn roots_have_any_trace_file(roots: &[SyncRoot]) -> bool {
-    roots.iter().any(|root| path_has_any_trace_file(&root.path))
+    roots.iter().any(|root| {
+        if let Some(conv) = &root.converter {
+            converter::root_has_matching_file(&root.path, root.include_base.as_deref(), conv)
+        } else {
+            path_has_any_trace_file(&root.path)
+        }
+    })
 }
 
 fn path_has_any_trace_file(path: &Path) -> bool {
@@ -1084,6 +1194,8 @@ mod tests {
             roots: vec![SyncRoot {
                 label: Some("test".to_owned()),
                 path: traces_dir,
+                converter: None,
+                include_base: None,
             }],
             max_record_bytes: 1024 * 1024,
             max_text_bytes: 64 * 1024,
@@ -1149,6 +1261,8 @@ mod tests {
             roots: vec![SyncRoot {
                 label: Some("test".to_owned()),
                 path: traces_dir,
+                converter: None,
+                include_base: None,
             }],
             max_record_bytes: 1024 * 1024,
             max_text_bytes: 64 * 1024,
@@ -1203,6 +1317,8 @@ mod tests {
                     roots: vec![SyncRoot {
                         label: Some("test".to_owned()),
                         path: traces_bg,
+                        converter: None,
+                        include_base: None,
                     }],
                     max_record_bytes: 1024 * 1024,
                     max_text_bytes: 64 * 1024,
@@ -1258,6 +1374,8 @@ mod tests {
                 &[SyncRoot {
                     label: Some("seed".to_owned()),
                     path: traces_dir.clone(),
+                    converter: None,
+                    include_base: None,
                 }],
                 &opts,
                 &mut progress,
@@ -1271,6 +1389,8 @@ mod tests {
             roots: vec![SyncRoot {
                 label: Some("test".to_owned()),
                 path: traces_dir,
+                converter: None,
+                include_base: None,
             }],
             max_record_bytes: 16 * 1024 * 1024,
             max_text_bytes: 64 * 1024,
@@ -1327,6 +1447,8 @@ mod tests {
             roots: vec![SyncRoot {
                 label: Some("empty".to_owned()),
                 path: empty_dir,
+                converter: None,
+                include_base: None,
             }],
             max_record_bytes: 1024 * 1024,
             max_text_bytes: 64 * 1024,
@@ -1365,5 +1487,77 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
         let _ = handle.join().expect("join watcher").expect("watch ok");
+    }
+
+    #[test]
+    fn converter_root_watch_filter_accepts_included_files_and_excludes_converted_dir() {
+        let dir = tempdir().expect("tempdir");
+        let raw_dir = dir.path().join("raw");
+        let exports_dir = raw_dir.join("exports");
+        std::fs::create_dir_all(&exports_dir).expect("create exports dir");
+        // Intentionally non-existent DB path to verify parent canonicalization.
+        let db = dir.path().join("index.sqlite");
+        let conv = super::RootConverterConfig {
+            command: vec!["convert".to_owned()],
+            include: vec!["exports/*.json".to_owned()],
+            timeout_secs: 30,
+            max_output_bytes: 1024 * 1024,
+        };
+        let canonical_root = raw_dir.canonicalize().expect("canonical raw dir");
+        let roots = vec![SyncRoot {
+            label: Some("custom-raw".to_owned()),
+            path: canonical_root.clone(),
+            converter: Some(conv),
+            include_base: None,
+        }];
+        let filter = PathFilter::with_converters(
+            &db,
+            std::slice::from_ref(&canonical_root),
+            &BTreeSet::new(),
+            &roots,
+        );
+        let json_file = canonical_root.join("exports/chat.json");
+        std::fs::write(&json_file, "{}\n").expect("write chat json");
+        let txt_file = canonical_root.join("exports/notes.txt");
+        let non_included_jsonl = canonical_root.join("unrelated.jsonl");
+        let canonical_db = dir
+            .path()
+            .canonicalize()
+            .expect("canonical dir")
+            .join("index.sqlite");
+        let materialized =
+            super::converter::converted_dir_path(&canonical_db).join("abc.canonical.jsonl");
+
+        assert!(filter.accepts(&json_file));
+        assert!(!filter.accepts(&txt_file));
+        assert!(
+            !filter.accepts(&non_included_jsonl),
+            "non-included .jsonl under converter root must not leak into native watch"
+        );
+        assert!(
+            !filter.accepts(&materialized),
+            "canonicalized .converted/ dir must be excluded even before DB exists"
+        );
+
+        let targeted = super::target_sync_root(json_file.clone(), &roots);
+        assert_eq!(targeted.path, json_file);
+        assert_eq!(targeted.label.as_deref(), Some("custom-raw"));
+        assert_eq!(
+            targeted.include_base.as_deref(),
+            Some(canonical_root.as_path())
+        );
+        assert!(super::roots_have_any_trace_file(&[targeted]));
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside.json");
+            std::fs::write(&outside, "{}\n").expect("write outside");
+            let link = canonical_root.join("exports/link.json");
+            std::os::unix::fs::symlink(&outside, &link).expect("create symlink");
+            assert!(
+                !filter.accepts(&link),
+                "symlinks inside converter roots must be rejected"
+            );
+        }
     }
 }

@@ -5,17 +5,22 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use super::converter::{self, RootConverterConfig};
 use super::indexer::{IndexOptions, sync_paths_observed};
 #[cfg(test)]
 use super::telemetry::NoopProgress;
 use super::telemetry::{IndexPhase, IndexTelemetry, ProgressObserver, database_storage_bytes};
-use crate::interface::output::IndexReport;
-use crate::storage::db::Store;
+use crate::interface::output::{IndexReport, SourceIndexResult};
+use crate::storage::db::{IndexingPolicy, Store, display_database_path};
 
 #[derive(Debug, Clone)]
 pub struct SyncRoot {
     pub label: Option<String>,
     pub path: PathBuf,
+    pub converter: Option<RootConverterConfig>,
+    /// Base directory for evaluating `/`-containing converter `include` globs
+    /// when `path` is a targeted single file emitted by `index watch`.
+    pub include_base: Option<PathBuf>,
 }
 
 /// Explicitly synchronizes configured trace roots.
@@ -49,9 +54,41 @@ pub fn execute_observed(
     let database_bytes_before = database_storage_bytes(store.path());
     let mut telemetry = IndexTelemetry::new();
     let prepare_started = Instant::now();
-    let paths = canonical_paths(roots)?;
+    let (paths, converter_skipped, converter_failed) =
+        prepare_sync_paths(store.path(), roots, options.rebuild)?;
     let bulk_load = store.is_empty()?;
     telemetry.record_duration(IndexPhase::Prepare, prepare_started.elapsed());
+
+    if paths.is_empty() {
+        let skipped_count = converter_skipped.len();
+        let failed_count = converter_failed.len();
+        let mut source_results = converter_skipped;
+        source_results.extend(converter_failed);
+        progress.finish();
+        let policy = store.indexing_policy()?.unwrap_or(IndexingPolicy {
+            max_indexed_record_bytes: options.max_record_bytes,
+            max_published_text_bytes: options.max_text_bytes,
+        });
+        return Ok(IndexReport {
+            adapters: Vec::new(),
+            database: display_database_path(store.path()),
+            indexing_policy: policy,
+            discovered_files: skipped_count + failed_count,
+            indexed_files: 0,
+            unchanged_files: 0,
+            rebuilt_files: 0,
+            reprojected_files: 0,
+            indexed_records: 0,
+            indexed_items: 0,
+            malformed_records: 0,
+            oversized_records: 0,
+            incomplete_files: 0,
+            skipped_files: skipped_count,
+            failed_files: failed_count,
+            metrics: telemetry.finish(database_bytes_before, database_storage_bytes(store.path())),
+            source_results,
+        });
+    }
 
     if bulk_load {
         let started = Instant::now();
@@ -74,6 +111,13 @@ pub fn execute_observed(
                 telemetry.record_duration(IndexPhase::BuildIndexes, started.elapsed());
             }
             progress.finish();
+            let extra_skipped = converter_skipped.len();
+            let extra_failed = converter_failed.len();
+            report.discovered_files += extra_skipped + extra_failed;
+            report.skipped_files += extra_skipped;
+            report.failed_files += extra_failed;
+            report.source_results.extend(converter_skipped);
+            report.source_results.extend(converter_failed);
             report.metrics =
                 telemetry.finish(database_bytes_before, database_storage_bytes(store.path()));
             Ok(report)
@@ -108,19 +152,42 @@ fn restore_secondary_indexes(
     result
 }
 
-fn canonical_paths(roots: &[SyncRoot]) -> Result<Vec<PathBuf>> {
-    roots
-        .iter()
-        .map(|root| {
-            root.path.canonicalize().with_context(|| {
-                format!(
-                    "failed to canonicalize trace root {}: {}",
-                    root.label.as_deref().unwrap_or("<unlabelled>"),
-                    root.path.display()
-                )
-            })
-        })
-        .collect()
+fn prepare_sync_paths(
+    database_path: &std::path::Path,
+    roots: &[SyncRoot],
+    rebuild: bool,
+) -> Result<(Vec<PathBuf>, Vec<SourceIndexResult>, Vec<SourceIndexResult>)> {
+    let mut paths = Vec::new();
+    let mut skipped = Vec::new();
+    let mut failed = Vec::new();
+    for root in roots {
+        if let Some(converter_cfg) = &root.converter {
+            let outcome = converter::materialize_root(
+                database_path,
+                root.label.as_deref(),
+                &root.path,
+                root.include_base.as_deref(),
+                converter_cfg,
+                rebuild,
+            )?;
+            paths.extend(outcome.materialized_paths);
+            skipped.extend(outcome.skipped);
+            failed.extend(outcome.failed);
+        } else {
+            paths.push(canonicalize_root_path(root)?);
+        }
+    }
+    Ok((paths, skipped, failed))
+}
+
+fn canonicalize_root_path(root: &SyncRoot) -> Result<PathBuf> {
+    root.path.canonicalize().with_context(|| {
+        format!(
+            "failed to canonicalize trace root {}: {}",
+            root.label.as_deref().unwrap_or("<unlabelled>"),
+            root.path.display()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -152,6 +219,8 @@ mod tests {
             &[SyncRoot {
                 label: Some("test".to_owned()),
                 path: trace,
+                converter: None,
+                include_base: None,
             }],
             &IndexOptions {
                 rebuild: false,
@@ -176,6 +245,8 @@ mod tests {
             &[SyncRoot {
                 label: Some("test".to_owned()),
                 path: trace,
+                converter: None,
+                include_base: None,
             }],
             &IndexOptions {
                 rebuild: false,

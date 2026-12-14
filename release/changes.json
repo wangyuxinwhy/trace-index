@@ -62,5 +62,10 @@
     "capability_id": "canonical-trace-v1",
     "audience": "on_request",
     "summary": "Index standard trace-index/v1 canonical JSONL exports with open custom Runtime identifiers."
+  },
+  {
+    "capability_id": "root-converters",
+    "audience": "on_request",
+    "summary": "Configure opt-in external [[roots]] converters to materialize non-standard local files into trace-index/v1 canonical JSONL during sync and watch."
   }
 ]
