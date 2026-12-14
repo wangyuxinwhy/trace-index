@@ -344,6 +344,7 @@ impl SessionBuilder {
             .fork_context_reference
             .map_or((None, None), |(parent, seq)| (Some(parent), Some(seq)));
         SessionProjection {
+            runtime: None,
             session_uuid,
             identity_confirmed,
             start_seq: self.start_seq,

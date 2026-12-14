@@ -99,13 +99,14 @@ pub(crate) fn sync_session(
     options: &mut IncrementalSyncOptions<'_>,
     telemetry: &mut IndexTelemetry,
 ) -> Result<WriteCounts> {
-    let (runtime, source_locator): (String, String) = transaction
+    let (adapter, source_locator): (String, String) = transaction
         .query_row(
             "SELECT adapter, path FROM trace_sources WHERE id = ?1",
             [source_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .context("failed to read Source runtime")?;
+    let runtime = session.runtime.clone().unwrap_or(adapter);
 
     let existing_session = load_existing_session_source(transaction, source_id)?;
     let Some(existing_session) = existing_session
@@ -1016,6 +1017,7 @@ mod tests {
         loops: Vec<LoopProjection>,
     ) -> SessionProjection {
         SessionProjection {
+            runtime: None,
             session_uuid: uuid.to_owned(),
             identity_confirmed: true,
             start_seq: 0,

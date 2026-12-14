@@ -113,8 +113,8 @@ pub(crate) fn get(path: &Path, runtime: &str, native_id: &str) -> Result<Documen
 
 fn validate_target(runtime: &str, native_id: &str) -> Result<()> {
     ensure!(
-        crate::adapters::adapter::AdapterKind::ALL_NAMES.contains(&runtime),
-        "unknown Runtime {runtime:?}; expected codex, pi, claude, antigravity, dsh, traex, workbuddy or kimi"
+        crate::adapters::adapter::is_valid_runtime_name(runtime),
+        "invalid Runtime {runtime:?}; expected a lowercase slug matching [a-z][a-z0-9_-]{{0,63}} excluding reserved 'canonical' (e.g. codex, pi, claude, or a custom Runtime)"
     );
     ensure!(!native_id.is_empty(), "native_id must not be empty");
     Ok(())

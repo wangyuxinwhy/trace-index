@@ -192,6 +192,7 @@ impl KimiProjector {
     pub(crate) fn new(locator: Locator<'_>, max_bytes: usize) -> Self {
         Self {
             session: SessionProjection {
+                runtime: None,
                 session_uuid: locator.native_id(),
                 identity_confirmed: false,
                 start_seq: 0,

@@ -6,6 +6,7 @@ All notable public changes to Trace Index are documented here.
 
 ### Added
 
+- Add the `trace-index/v1` canonical JSONL interchange Adapter (`canonical-trace-v1`) and open Format 5 Runtime slug constraints (`[a-z][a-z0-9_-]{0,63}`) across storage, public views, `index status`, and `session metadata`, allowing external exporters and custom Agent Runtimes to index directly without modifying core adapters.
 - Add `trace-index render` (`traceshow`) to compile declarative Markdown reports (`<Claim>`, `<Fold>`, `<TraceItem>`, `<TraceRecord>`, `<TraceRef>`, `<TraceContext>`, `<TraceTable>`) into self-contained, offline-readable, printable HTML backed by verified indexed evidence, `--check` preflight validation, `--from-session` scaffolding, and embedded/sidecar JSON provenance manifests.
 - Add per-Adapter `projection_revision` automatic re-projection (`reprojected_files` in `index sync`, `stale_projection_sources` in `index status`) and project Antigravity CLI `MODEL/GENERIC` steps as heuristic `tool.output` Items paired positionally to `PLANNER_RESPONSE.tool_calls`.
 - Extend `record verify` to accept multiple Record IDs or `--all` using a shared handle-caching batch verifier.

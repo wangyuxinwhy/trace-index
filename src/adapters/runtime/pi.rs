@@ -271,6 +271,7 @@ impl SessionBuilder {
             turn.usage = usage.remove(&turn.start_seq);
         }
         SessionProjection {
+            runtime: None,
             session_uuid: self.session_uuid,
             identity_confirmed: self.identity_confirmed,
             start_seq: self.start_seq,

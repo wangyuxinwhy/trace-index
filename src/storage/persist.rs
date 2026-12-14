@@ -305,13 +305,18 @@ fn store_session(
     record_ids: &HashMap<u64, i64>,
     telemetry: &mut IndexTelemetry,
 ) -> Result<(i64, String)> {
-    let (runtime, source_locator): (String, String) = transaction
+    let (adapter, source_locator): (String, String) = transaction
         .query_row(
             "SELECT adapter, path FROM trace_sources WHERE id = ?1",
             [source_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .context("failed to read Source runtime")?;
+    let runtime = session.runtime.clone().unwrap_or(adapter);
+    ensure!(
+        crate::adapters::adapter::is_valid_runtime_name(&runtime),
+        "invalid Runtime identifier {runtime:?}"
+    );
     let identity_record_id = record_id(record_ids, session.start_seq, "Session identity")?;
 
     let started = Instant::now();

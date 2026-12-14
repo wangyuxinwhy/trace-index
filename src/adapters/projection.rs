@@ -329,6 +329,10 @@ mod tests {
 
 #[derive(Debug)]
 pub(crate) struct SessionProjection {
+    /// Declared Runtime identifier when an interchange adapter (such as
+    /// `canonical`) publishes sessions on behalf of another Runtime. Built-in
+    /// Runtime adapters leave this `None` and default to their adapter name.
+    pub runtime: Option<String>,
     pub session_uuid: String,
     /// Whether a Runtime structure directly established `session_uuid`.
     /// Incomplete adapter builders may exist while scanning, but publication

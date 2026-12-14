@@ -19,7 +19,11 @@ impl Capabilities {
         Self {
             templates: sorted_names(template::builtin_names()),
             runtimes: sorted_names(AdapterKind::ALL_NAMES.iter().copied()),
-            features: sorted_names([render::CAPABILITY_ID, update::agent::CAPABILITY_ID]),
+            features: sorted_names([
+                crate::adapters::runtime::canonical::CAPABILITY_ID,
+                render::CAPABILITY_ID,
+                update::agent::CAPABILITY_ID,
+            ]),
         }
     }
 

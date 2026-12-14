@@ -98,8 +98,9 @@ public_view! {
         source_id: i64 = "s.id",
         /// Canonical absolute locator of the original Source file.
         locator: String = "s.path",
-        /// Runtime that defines the Source's native structure.
-        runtime: String = "s.adapter",
+        /// Runtime that defines the Source's native structure, or the declared
+        /// Runtime for a `trace-index/v1` canonical Source.
+        runtime: String = "COALESCE((SELECT ds.runtime FROM session_sources ss JOIN domain_sessions ds ON ds.id = ss.session_id WHERE ss.source_id = s.id LIMIT 1), s.adapter)",
     }
     from "FROM trace_sources s";
 }
