@@ -109,7 +109,7 @@ converter_max_output_bytes = 67108864
 
 Converter execution protocol:
 
-- **Write-path only**: converters run only during explicit `index sync` and `index watch` batches. Read commands (`query`, `render`, `record inspect`, `record verify`, `index status`) never execute external commands.
+- **Write-path only**: converters run only during explicit `index sync` and `index watch` batches. Read commands (`query`, `record inspect`, `record verify`, `index status`) never execute external commands.
 - **Invocation**: `trace-index` executes `converter[0]` directly without a shell, passing `[converter[1..], <raw_file_path>]`, closed stdin, and environment variables `TRACE_INDEX_SOURCE_PATH` and `TRACE_INDEX_ROOT_LABEL`. If `converter[0]` starts with `~` or contains a path separator, it is resolved relative to `config.toml`; bare executable names use `PATH`.
 - **Exit and stdout contract**: exit `0` with newline-terminated `trace-index/v1` canonical JSONL succeeds; exit `0` with empty stdout skips the file without error (useful for metadata files such as `state.json`); non-zero exit, timeout, oversized output, or non-canonical output fails that Source without overwriting previously materialized evidence.
 - **Managed materialization and incremental caching**: validated outputs are atomically persisted under `<database>.converted/` alongside a metadata cache keyed by `(raw_path, size, mtime, converter_command)`. Unchanged inputs skip converter execution completely unless `--rebuild` is passed. `record verify` verifies the materialized file directly and deterministically.

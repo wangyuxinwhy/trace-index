@@ -3,7 +3,6 @@ mod domain;
 mod indexing;
 mod ingest;
 mod interface;
-mod query;
 mod shell;
 mod storage;
 

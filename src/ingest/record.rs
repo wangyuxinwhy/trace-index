@@ -183,8 +183,7 @@ pub fn verify_all_records(store: &Store) -> Result<RecordBatchVerification> {
     })
 }
 
-/// File-handle-caching physical Record verifier shared by batch `record verify`
-/// and `trace-index render`.
+/// File-handle-caching physical Record verifier used by batch `record verify`.
 pub(crate) struct RecordBatchVerifier {
     open_files: HashMap<String, Option<File>>,
 }
@@ -236,67 +235,6 @@ impl RecordBatchVerifier {
         file.seek(SeekFrom::Start(record.byte_offset))
             .with_context(context)?;
         verify_from_reader(record, file, capture)
-    }
-}
-
-/// Decoded inline image extracted from a physical Record JSON payload.
-#[derive(Debug, Clone)]
-pub(crate) struct InlineImage {
-    pub(crate) media_type: String,
-    pub(crate) data_uri: String,
-}
-
-/// Extracts bounded inline base64 images from a parsed Record JSON value.
-///
-/// Recognizes standard `data:image/...;base64,...` strings and Antigravity
-/// `media` objects (`{mime_type, data}`).
-pub(crate) fn extract_inline_images(value: &Value, max_asset_bytes: usize) -> Vec<InlineImage> {
-    let mut images = Vec::new();
-    collect_inline_images(value, max_asset_bytes, &mut images);
-    images
-}
-
-fn collect_inline_images(value: &Value, max_asset_bytes: usize, out: &mut Vec<InlineImage>) {
-    match value {
-        Value::String(text) => {
-            if let Some(data) = parse_data_uri(text)
-                && data.media_type.starts_with("image/")
-            {
-                let estimated = data.encoded.len().saturating_add(3) / 4 * 3;
-                if estimated <= max_asset_bytes {
-                    out.push(InlineImage {
-                        media_type: data.media_type.to_owned(),
-                        data_uri: format!("data:{};base64,{}", data.media_type, data.encoded),
-                    });
-                }
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                collect_inline_images(item, max_asset_bytes, out);
-            }
-        }
-        Value::Object(map) => {
-            if let (Some(Value::String(mime)), Some(Value::String(data))) =
-                (map.get("mime_type"), map.get("data"))
-                && mime.starts_with("image/")
-                && !data.is_empty()
-            {
-                let encoded = parse_data_uri(data).map_or(data.as_str(), |parsed| parsed.encoded);
-                let estimated = encoded.len().saturating_add(3) / 4 * 3;
-                if estimated <= max_asset_bytes {
-                    out.push(InlineImage {
-                        media_type: mime.clone(),
-                        data_uri: format!("data:{mime};base64,{encoded}"),
-                    });
-                }
-                return;
-            }
-            for child in map.values() {
-                collect_inline_images(child, max_asset_bytes, out);
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 
