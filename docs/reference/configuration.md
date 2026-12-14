@@ -39,6 +39,10 @@ Fields:
 - `roots`: zero or more Source files or directories recursively searched for `.jsonl` and supported Zstandard-compressed Sources (see [Supported Trace Formats](supported-traces.md)).
 - `roots[].label`: optional diagnostic label. It does not select the Runtime Adapter.
 - `roots[].path`: Source file or directory path.
+- `roots[].converter`: optional command argv array (executed directly without a shell) for translating non-standard local files under this root into `trace-index/v1` canonical JSONL during explicit write operations (`index sync` and `index watch`).
+- `roots[].include`: required non-empty glob pattern list when `roots[].converter` is set (forbidden otherwise). Wildcards `*` (matching any sequence of characters) and `?` (matching one character) are supported. Patterns containing `/` match paths relative to the root; bare patterns such as `*.json` match file names at any depth.
+- `roots[].converter_timeout_secs`: optional per-file converter execution timeout in seconds (defaults to `30`; requires `roots[].converter`).
+- `roots[].converter_max_output_bytes`: optional maximum stdout byte budget per converted file (defaults to `67108864`, 64 MiB; requires `roots[].converter`).
 
 `roots[].name` from configuration files created by Trace Index 0.1.0 remains accepted as an alias for `label`; new files write `label`.
 
@@ -89,6 +93,27 @@ The two indexing limits change which Source content becomes a published fact, so
 
 `index status` and every synchronization report return the stored policy.
 
+## External root converters
+
+When a local tool writes non-standard files that cannot be indexed directly by a built-in Adapter, a `[[roots]]` entry may declare an explicit `converter` command array and `include` glob patterns:
+
+```toml
+[[roots]]
+label = "custom-ide"
+path = "~/.local/share/custom-ide/chats"
+include = ["*.json"]
+converter = ["/path/to/custom-to-canonical", "--strict"]
+converter_timeout_secs = 30
+converter_max_output_bytes = 67108864
+```
+
+Converter execution protocol:
+
+- **Write-path only**: converters run only during explicit `index sync` and `index watch` batches. Read commands (`query`, `render`, `record inspect`, `record verify`, `index status`) never execute external commands.
+- **Invocation**: `trace-index` executes `converter[0]` directly without a shell, passing `[converter[1..], <raw_file_path>]`, closed stdin, and environment variables `TRACE_INDEX_SOURCE_PATH` and `TRACE_INDEX_ROOT_LABEL`. If `converter[0]` starts with `~` or contains a path separator, it is resolved relative to `config.toml`; bare executable names use `PATH`.
+- **Exit and stdout contract**: exit `0` with newline-terminated `trace-index/v1` canonical JSONL succeeds; exit `0` with empty stdout skips the file without error (useful for metadata files such as `state.json`); non-zero exit, timeout, oversized output, or non-canonical output fails that Source without overwriting previously materialized evidence.
+- **Managed materialization and incremental caching**: validated outputs are atomically persisted under `<database>.converted/` alongside a metadata cache keyed by `(raw_path, size, mtime, converter_command)`. Unchanged inputs skip converter execution completely unless `--rebuild` is passed. `record verify` verifies the materialized file directly and deterministically.
+
 ## User SQL templates
 
 Optional custom `.sql` query templates may be placed in `<config_dir>/templates/*.sql` (the `templates` subdirectory beside the resolved configuration file; the current working directory is never searched). Each file starts with a `/* trace-index-template ... */` TOML metadata comment block (`name`, `description`, optional `min_format`, `default_limit`, and `[params.<name>]`) followed by a single read-only SQL statement with native `:param` placeholders and optional `-- #if <param>` / `-- #if !<param>` / `-- #if <param>=<value>` (for `enum` or `string` parameters without whitespace) / `-- #else` / `-- #endif` line conditionals. User template names must be unique across user files and cannot shadow built-in template names.
@@ -97,4 +122,4 @@ Optional custom `.sql` query templates may be placed in `<config_dir>/templates/
 
 - `config init` creates and validates one file without overwriting, creating a database, or synchronizing traces. It records the built-in initial indexing values; an existing non-empty database still owns its established policy. `--root PATH` is repeatable, `--discover` adds only standard Runtime roots that currently exist, and `--db` writes an initial database path.
 - `config show` resolves values and reports their origins without inspecting the filesystem.
-- `config check` performs a read-only preflight of configured root existence, type, canonical duplication, database path ancestry, existing database Storage Format compatibility (`database_format_upgrade_required` warning when an existing index uses an older format), metadata store readability, and user SQL templates in `<config_dir>/templates/*.sql`. Parse and schema errors exit before a report. In a returned report, Error issues make `valid` false and cause exit 1; Warning-only reports exit 0. `configured_sync_ready` additionally requires at least one configured root.
+- `config check` performs a read-only preflight of configured root existence, type, converter executable availability (`converter_unavailable`), canonical duplication, database path ancestry, existing database Storage Format compatibility (`database_format_upgrade_required` warning when an existing index uses an older format), metadata store readability, and user SQL templates in `<config_dir>/templates/*.sql`. Parse and schema errors exit before a report. In a returned report, Error issues make `valid` false and cause exit 1; Warning-only reports exit 0. `configured_sync_ready` additionally requires at least one configured root.

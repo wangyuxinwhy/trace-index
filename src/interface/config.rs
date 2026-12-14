@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::indexing::converter::{
+    DEFAULT_CONVERTER_MAX_OUTPUT_BYTES, DEFAULT_CONVERTER_TIMEOUT_SECS, RootConverterConfig,
+};
 use crate::ingest::source::is_trace_file;
 use crate::interface::update::UpdateNotice;
 
@@ -74,6 +77,14 @@ struct FileRootConfig {
     #[serde(default, alias = "name", skip_serializing_if = "Option::is_none")]
     label: Option<String>,
     path: PathBuf,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    include: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    converter: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    converter_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    converter_max_output_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -128,6 +139,8 @@ pub struct EffectiveRootConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     pub path: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub converter: Option<RootConverterConfig>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -315,12 +328,7 @@ fn resolve_config(
     let roots = config
         .roots
         .into_iter()
-        .map(|root| {
-            Ok(EffectiveRootConfig {
-                label: root.label,
-                path: resolve_file_path(&root.path, base, context)?,
-            })
-        })
+        .map(|root| resolve_root(root, base, context))
         .collect::<Result<Vec<_>>>()?;
     validate_resolved_roots(&roots)?;
 
@@ -403,6 +411,10 @@ pub(crate) fn initialize_selected(
             Ok(FileRootConfig {
                 label: None,
                 path: resolve_cli_path(path, &context)?,
+                include: Vec::new(),
+                converter: None,
+                converter_timeout_secs: None,
+                converter_max_output_bytes: None,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -520,47 +532,7 @@ pub(crate) fn check_selected(
 
     let mut canonical_roots = HashMap::new();
     for root in &loaded.effective.roots {
-        match fs::metadata(&root.path) {
-            Ok(metadata) if metadata.is_dir() => {}
-            Ok(metadata) if metadata.is_file() && is_trace_file(&root.path) => {}
-            Ok(_) => issues.push(ConfigCheckIssue {
-                level: ConfigCheckLevel::Error,
-                code: "unsupported_root_type",
-                message: "a root must be a directory, a .jsonl file, a Codex .jsonl.zst file, or a DSH .jsonl.zstd file"
-                    .to_owned(),
-                path: Some(root.path.clone()),
-            }),
-            Err(error) => {
-                issues.push(ConfigCheckIssue {
-                    level: ConfigCheckLevel::Error,
-                    code: "root_unavailable",
-                    message: format!("failed to inspect configured root: {error}"),
-                    path: Some(root.path.clone()),
-                });
-                continue;
-            }
-        }
-        match root.path.canonicalize() {
-            Ok(canonical) => {
-                if let Some(previous) = canonical_roots.insert(canonical, root.path.clone()) {
-                    issues.push(ConfigCheckIssue {
-                        level: ConfigCheckLevel::Error,
-                        code: "duplicate_canonical_root",
-                        message: format!(
-                            "this root resolves to the same location as {}",
-                            previous.display()
-                        ),
-                        path: Some(root.path.clone()),
-                    });
-                }
-            }
-            Err(error) => issues.push(ConfigCheckIssue {
-                level: ConfigCheckLevel::Error,
-                code: "root_canonicalization_failed",
-                message: format!("failed to canonicalize configured root: {error}"),
-                path: Some(root.path.clone()),
-            }),
-        }
+        check_configured_root(root, &mut canonical_roots, &mut issues);
     }
     check_database_path(&loaded.effective.database.path, &mut issues);
     for issue in
@@ -584,6 +556,111 @@ pub(crate) fn check_selected(
         issues,
         update: None,
     })
+}
+
+fn resolve_root(
+    root: FileRootConfig,
+    base: &Path,
+    context: &ResolutionContext,
+) -> Result<EffectiveRootConfig> {
+    let converter = root
+        .converter
+        .map(|command| -> Result<RootConverterConfig> {
+            let command = resolve_converter_command(command, base, context)?;
+            Ok(RootConverterConfig {
+                command,
+                include: root.include,
+                timeout_secs: root
+                    .converter_timeout_secs
+                    .unwrap_or(DEFAULT_CONVERTER_TIMEOUT_SECS),
+                max_output_bytes: root
+                    .converter_max_output_bytes
+                    .unwrap_or(DEFAULT_CONVERTER_MAX_OUTPUT_BYTES),
+            })
+        })
+        .transpose()?;
+    Ok(EffectiveRootConfig {
+        label: root.label,
+        path: resolve_file_path(&root.path, base, context)?,
+        converter,
+    })
+}
+
+fn check_configured_root(
+    root: &EffectiveRootConfig,
+    canonical_roots: &mut HashMap<PathBuf, PathBuf>,
+    issues: &mut Vec<ConfigCheckIssue>,
+) {
+    if let Some(converter) = &root.converter
+        && let Some(executable) = converter.command.first()
+        && is_explicit_executable_path(executable)
+    {
+        let exe_path = Path::new(executable);
+        if !is_executable_file(exe_path) {
+            issues.push(ConfigCheckIssue {
+                level: ConfigCheckLevel::Error,
+                code: "converter_unavailable",
+                message: format!(
+                    "configured converter executable does not exist or is not executable: {executable}"
+                ),
+                path: Some(exe_path.to_path_buf()),
+            });
+        }
+    }
+    match fs::metadata(&root.path) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(metadata)
+            if metadata.is_file()
+                && match &root.converter {
+                    Some(conv) => conv.matches_path(
+                        root.path.parent().unwrap_or(&root.path),
+                        &root.path,
+                    ),
+                    None => is_trace_file(&root.path),
+                } => {}
+        Ok(_) => issues.push(ConfigCheckIssue {
+            level: ConfigCheckLevel::Error,
+            code: "unsupported_root_type",
+            message: if root.converter.is_some() {
+                "a converter root must be a directory or a regular file matching its include patterns"
+                    .to_owned()
+            } else {
+                "a root must be a directory, a .jsonl file, a Codex .jsonl.zst file, or a DSH .jsonl.zstd file"
+                    .to_owned()
+            },
+            path: Some(root.path.clone()),
+        }),
+        Err(error) => {
+            issues.push(ConfigCheckIssue {
+                level: ConfigCheckLevel::Error,
+                code: "root_unavailable",
+                message: format!("failed to inspect configured root: {error}"),
+                path: Some(root.path.clone()),
+            });
+            return;
+        }
+    }
+    match root.path.canonicalize() {
+        Ok(canonical) => {
+            if let Some(previous) = canonical_roots.insert(canonical, root.path.clone()) {
+                issues.push(ConfigCheckIssue {
+                    level: ConfigCheckLevel::Error,
+                    code: "duplicate_canonical_root",
+                    message: format!(
+                        "this root resolves to the same location as {}",
+                        previous.display()
+                    ),
+                    path: Some(root.path.clone()),
+                });
+            }
+        }
+        Err(error) => issues.push(ConfigCheckIssue {
+            level: ConfigCheckLevel::Error,
+            code: "root_canonicalization_failed",
+            message: format!("failed to canonicalize configured root: {error}"),
+            path: Some(root.path.clone()),
+        }),
+    }
 }
 
 fn check_database_path(path: &Path, issues: &mut Vec<ConfigCheckIssue>) {
@@ -689,8 +766,75 @@ fn validate_file_config(config: &FileConfig) -> Result<()> {
         {
             bail!("roots[{index}].label must not be empty when supplied");
         }
+        if let Some(command) = &root.converter {
+            if command.is_empty() || command[0].trim().is_empty() {
+                bail!("roots[{index}].converter must be a non-empty command array");
+            }
+            if root.include.is_empty() {
+                bail!(
+                    "roots[{index}].converter requires at least one roots[{index}].include pattern"
+                );
+            }
+            if root.include.iter().any(|pattern| pattern.trim().is_empty()) {
+                bail!("roots[{index}].include patterns must not be empty");
+            }
+            if root.converter_timeout_secs == Some(0) {
+                bail!("roots[{index}].converter_timeout_secs must be greater than zero");
+            }
+            if root.converter_max_output_bytes == Some(0) {
+                bail!("roots[{index}].converter_max_output_bytes must be greater than zero");
+            }
+        } else {
+            if !root.include.is_empty() {
+                bail!("roots[{index}].include requires roots[{index}].converter");
+            }
+            if root.converter_timeout_secs.is_some() {
+                bail!("roots[{index}].converter_timeout_secs requires roots[{index}].converter");
+            }
+            if root.converter_max_output_bytes.is_some() {
+                bail!(
+                    "roots[{index}].converter_max_output_bytes requires roots[{index}].converter"
+                );
+            }
+        }
     }
     Ok(())
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn is_explicit_executable_path(executable: &str) -> bool {
+    executable.starts_with('~') || executable.contains('/') || executable.contains('\\')
+}
+
+fn resolve_converter_command(
+    mut command: Vec<String>,
+    base: &Path,
+    context: &ResolutionContext,
+) -> Result<Vec<String>> {
+    if let Some(executable) = command.first_mut()
+        && is_explicit_executable_path(executable)
+    {
+        let resolved = resolve_file_path(Path::new(executable.as_str()), base, context)?;
+        *executable = resolved.to_string_lossy().into_owned();
+    }
+    Ok(command)
 }
 
 fn validate_resolved_roots(roots: &[EffectiveRootConfig]) -> Result<()> {
@@ -745,6 +889,10 @@ fn discover_standard_roots(context: &ResolutionContext) -> Result<Vec<FileRootCo
     .map(|(label, path)| FileRootConfig {
         label: Some(label.to_owned()),
         path,
+        include: Vec::new(),
+        converter: None,
+        converter_timeout_secs: None,
+        converter_max_output_bytes: None,
     })
     .collect())
 }
