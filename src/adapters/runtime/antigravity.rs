@@ -365,6 +365,7 @@ impl AntigravityProjector {
     pub(crate) fn new(session_uuid: String, max_text_bytes: usize) -> Self {
         Self {
             session: SessionProjection {
+                runtime: None,
                 session_uuid,
                 identity_confirmed: false,
                 start_seq: 0,

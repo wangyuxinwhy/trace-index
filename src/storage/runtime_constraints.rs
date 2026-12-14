@@ -13,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::adapters::adapter::AdapterKind;
 
+use super::public_schema::recreate_public_views;
 use super::schema::CREATE_SCHEMA;
 
 const TABLES: &[&str] = &["trace_sources", "domain_sessions", "item_session_links"];
@@ -51,11 +52,23 @@ fn needs_upgrade(connection: &Connection) -> Result<bool> {
                 |row| row.get(0),
             )
             .with_context(|| format!("failed to inspect schema declaration for {table}"))?;
-        if !declares_all_runtimes(&sql) {
+        if !table_is_current(table, &sql) {
             return Ok(true);
         }
     }
-    Ok(false)
+    Ok(!sources_view_is_current(connection)?)
+}
+
+fn sources_view_is_current(connection: &Connection) -> Result<bool> {
+    let sql: Option<String> = connection
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='view' AND name='sources'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("failed to inspect schema declaration for sources view")?;
+    Ok(sql.is_some_and(|ddl| ddl.contains("session_sources") && ddl.contains("domain_sessions")))
 }
 
 fn table_columns(connection: &Connection, table: &str) -> Result<Vec<String>> {
@@ -68,10 +81,19 @@ fn table_columns(connection: &Connection, table: &str) -> Result<Vec<String>> {
     Ok(columns)
 }
 
-fn declares_all_runtimes(table_sql: &str) -> bool {
-    AdapterKind::ALL_NAMES
-        .iter()
-        .all(|runtime| table_sql.contains(&format!("'{runtime}'")))
+const OPEN_RUNTIME_MARKER: &str = "NOT GLOB '*[^a-z0-9_-]*'";
+const RESERVED_CANONICAL_MARKER: &str = "<> 'canonical'";
+
+fn table_is_current(table: &str, table_sql: &str) -> bool {
+    match table {
+        "trace_sources" => AdapterKind::ALL_ADAPTERS
+            .iter()
+            .all(|adapter| table_sql.contains(&format!("'{adapter}'"))),
+        "domain_sessions" | "item_session_links" => {
+            table_sql.contains(OPEN_RUNTIME_MARKER) && table_sql.contains(RESERVED_CANONICAL_MARKER)
+        }
+        _ => false,
+    }
 }
 
 fn upgrade(connection: &mut Connection) -> Result<()> {
@@ -85,7 +107,7 @@ fn upgrade(connection: &mut Connection) -> Result<()> {
             [table],
             |row| row.get(0),
         )?;
-        if declares_all_runtimes(&sql) {
+        if table_is_current(table, &sql) {
             continue;
         }
         let before_count: i64 =
@@ -130,6 +152,10 @@ fn upgrade(connection: &mut Connection) -> Result<()> {
             transaction.execute_batch(&object)?;
         }
         changed = true;
+    }
+    if changed || !sources_view_is_current(&transaction)? {
+        recreate_public_views(&transaction)
+            .context("failed to refresh public views during Runtime upgrade")?;
     }
     if changed {
         // Avoid an unscoped `PRAGMA foreign_key_check`, which scans every row
@@ -177,11 +203,35 @@ mod tests {
         let connection = Connection::open(path).unwrap();
         crate::storage::db::register_query_functions(&connection, 5).unwrap();
         let mut ddl = CREATE_SCHEMA.to_owned();
-        for runtime in omitted_runtimes {
-            ddl = ddl.replace(&format!(", '{runtime}'"), "");
-        }
+        // Simulate pre-open-runtime Format 5 databases that carried closed
+        // `IN (...)` runtime constraints and lacked newer adapters/runtimes.
+        let closed_runtimes = AdapterKind::ALL_NAMES
+            .iter()
+            .filter(|name| !omitted_runtimes.contains(name))
+            .map(|name| format!("'{name}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        ddl = ddl.replace(
+            "CHECK (adapter IN ('codex', 'claude', 'pi', 'antigravity', 'dsh', 'traex', 'workbuddy', 'kimi', 'canonical'))",
+            &format!("CHECK (adapter IN ({closed_runtimes}))"),
+        );
+        ddl = ddl.replace(
+            "CHECK (length(runtime) BETWEEN 1 AND 64 AND runtime GLOB '[a-z]*' AND runtime NOT GLOB '*[^a-z0-9_-]*' AND runtime <> 'canonical')",
+            &format!("CHECK (runtime IN ({closed_runtimes}))"),
+        );
+        ddl = ddl.replace(
+            "CHECK (length(target_runtime) BETWEEN 1 AND 64 AND target_runtime GLOB '[a-z]*' AND target_runtime NOT GLOB '*[^a-z0-9_-]*' AND target_runtime <> 'canonical')",
+            &format!("CHECK (target_runtime IN ({closed_runtimes}))"),
+        );
         connection.execute_batch(&ddl).unwrap();
         recreate_public_views(&connection).unwrap();
+        // Simulate pre-canonical Format 5 `sources` view that returned `s.adapter` directly.
+        connection
+            .execute_batch(
+                "DROP VIEW sources;
+                 CREATE VIEW sources AS SELECT s.id AS source_id, s.path AS locator, s.adapter AS runtime FROM trace_sources s;",
+            )
+            .unwrap();
         // Format 5 releases with every Runtime except Kimi had adapter_revision.
         if omitted_runtimes != ["kimi"] {
             connection
@@ -228,6 +278,7 @@ mod tests {
             (&["workbuddy"][..], false),
             (&["kimi"][..], false),
             (&["kimi"][..], true),
+            (&[][..], true),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("legacy.sqlite");
@@ -242,7 +293,7 @@ mod tests {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert!(!declares_all_runtimes(&before));
+            assert!(!table_is_current("trace_sources", &before));
             drop(reader);
 
             let writer = Store::open(&path).unwrap();
@@ -325,22 +376,62 @@ mod tests {
     }
 
     fn assert_all_runtime_constraints(db: &Connection) {
-        for runtime in AdapterKind::ALL_NAMES {
+        for adapter in AdapterKind::ALL_ADAPTERS {
+            db.execute_batch("SAVEPOINT adapter_probe").unwrap();
+            db.execute(
+                "INSERT INTO trace_sources(adapter,path) VALUES(?1,?2)",
+                [*adapter, &format!("/{adapter}.jsonl")],
+            )
+            .unwrap();
+            db.execute_batch("ROLLBACK TO adapter_probe; RELEASE adapter_probe")
+                .unwrap();
+        }
+        for runtime in AdapterKind::ALL_NAMES
+            .iter()
+            .copied()
+            .chain(["custom-ide", "my_agent_2"])
+        {
             db.execute_batch("SAVEPOINT runtime_probe").unwrap();
             db.execute(
                 "INSERT INTO domain_sessions(runtime,native_id) VALUES(?1,'new-runtime')",
                 [runtime],
             )
             .unwrap();
-            db.execute(
-                "INSERT INTO trace_sources(adapter,path) VALUES(?1,?2)",
-                [*runtime, &format!("/{runtime}.jsonl")],
-            )
-            .unwrap();
             db.execute("INSERT OR REPLACE INTO item_session_links(item_id,target_runtime,target_native_id,json_member) VALUES(55,?1,'new-runtime','source_session_id')", [runtime]).unwrap();
             db.execute_batch("ROLLBACK TO runtime_probe; RELEASE runtime_probe")
                 .unwrap();
         }
+        for invalid in ["", "BadCaps", "1numeric", "bad/slash", "canonical"] {
+            assert!(
+                db.execute(
+                    "INSERT INTO domain_sessions(runtime,native_id) VALUES(?1,'bad')",
+                    [invalid],
+                )
+                .is_err(),
+                "invalid runtime {invalid:?} must be rejected"
+            );
+        }
+        // Verify upgraded `sources` view resolves declared custom runtime for canonical Sources.
+        db.execute_batch("SAVEPOINT canonical_source_view_probe")
+            .unwrap();
+        db.execute_batch(
+            "INSERT INTO trace_sources(id,adapter,path) VALUES(991,'canonical','/canonical.jsonl');
+             INSERT INTO trace_records(id,source_id,seq,byte_offset,byte_length,raw_hash,parse_status)
+                 VALUES(992,991,0,0,1,'fp','ok');
+             INSERT INTO domain_sessions(id,runtime,native_id) VALUES(993,'custom-ide','task-1');
+             INSERT INTO session_sources(session_id,source_id,identity_record_id) VALUES(993,991,992);",
+        )
+        .unwrap();
+        let view_runtime: String = db
+            .query_row("SELECT runtime FROM sources WHERE source_id=991", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(view_runtime, "custom-ide");
+        db.execute_batch(
+            "ROLLBACK TO canonical_source_view_probe; RELEASE canonical_source_view_probe",
+        )
+        .unwrap();
     }
 
     #[test]
@@ -374,7 +465,7 @@ mod tests {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert!(!declares_all_runtimes(&sql));
+            assert!(!table_is_current(table, &sql));
         }
         assert!(
             db.pragma_query_value(None, "foreign_keys", |r| r.get::<_, bool>(0))

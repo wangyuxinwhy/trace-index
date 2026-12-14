@@ -23,6 +23,7 @@ pub(crate) const SUBAGENT_REPORT: &str = "subagent.report";
 
 pub(crate) const RUNTIME_UNKNOWN: &str = "runtime.unknown";
 pub(crate) const RUNTIME_INSTRUCTIONS: &str = "runtime.instructions";
+pub(crate) const RUNTIME_CONTEXT: &str = "runtime.context";
 pub(crate) const RUNTIME_COMPACTION: &str = "runtime.compaction_summary";
 pub(crate) const RUNTIME_STATE: &str = "runtime.state";
 pub(crate) const RUNTIME_LIFECYCLE: &str = "runtime.lifecycle";
@@ -119,6 +120,7 @@ pub(crate) mod basis {
     pub(crate) const MARKDOWN_HEADER: &str = "markdown_header";
     pub(crate) const TEXT_PREFIX: &str = "text_prefix";
     pub(crate) const NO_MARKER: &str = "no_marker";
+    pub(crate) const DECLARED_HEURISTIC: &str = "declared_heuristic";
 }
 
 pub(crate) fn basis_is_heuristic(term: &str) -> bool {
@@ -132,6 +134,7 @@ pub(crate) fn basis_is_heuristic(term: &str) -> bool {
             | basis::MARKDOWN_HEADER
             | basis::TEXT_PREFIX
             | basis::NO_MARKER
+            | basis::DECLARED_HEURISTIC
     )
 }
 

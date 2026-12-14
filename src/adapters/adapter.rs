@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use super::projection::{RecordFacts, SessionProjection};
 use super::runtime::antigravity::{self, AntigravityProjector};
+use super::runtime::canonical::{self, CanonicalProjector};
 use super::runtime::claude::ClaudeProjector;
 use super::runtime::codex::CodexProjector;
 use super::runtime::dsh::{self, DshProjector};
@@ -25,6 +26,23 @@ pub(crate) enum AdapterKind {
     Traex,
     Workbuddy,
     Kimi,
+    Canonical,
+}
+
+/// Validates a Runtime slug stored in `sessions.runtime` and session metadata.
+///
+/// Built-in Runtimes and custom Runtimes declared via `trace-index/v1`
+/// canonical traces share this rule: 1–64 ASCII bytes, starting with a
+/// lowercase letter, followed by lowercase letters, digits, `-`, or `_`,
+/// excluding the reserved interchange Adapter name `canonical`.
+pub(crate) fn is_valid_runtime_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    name != "canonical"
+        && (1..=64).contains(&bytes.len())
+        && bytes[0].is_ascii_lowercase()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
 }
 
 impl AdapterKind {
@@ -40,7 +58,7 @@ impl AdapterKind {
         match self {
             Self::Antigravity | Self::Pi => 3,
             Self::Codex | Self::Claude => 2,
-            Self::Dsh | Self::Traex | Self::Workbuddy | Self::Kimi => 1,
+            Self::Dsh | Self::Traex | Self::Workbuddy | Self::Kimi | Self::Canonical => 1,
         }
     }
 
@@ -54,8 +72,7 @@ impl AdapterKind {
         }
     }
 
-    /// Canonical list of Runtime names supported by this binary, used to keep
-    /// storage CHECK constraints and metadata validation synchronized.
+    /// Built-in native Runtime names advertised in `schema capabilities`.
     pub(crate) const ALL_NAMES: &[&str] = &[
         "codex",
         "claude",
@@ -65,6 +82,19 @@ impl AdapterKind {
         "traex",
         "workbuddy",
         "kimi",
+    ];
+
+    /// Every compiled Adapter key stored in `trace_sources.adapter`.
+    pub(crate) const ALL_ADAPTERS: &[&str] = &[
+        "codex",
+        "claude",
+        "pi",
+        "antigravity",
+        "dsh",
+        "traex",
+        "workbuddy",
+        "kimi",
+        "canonical",
     ];
 
     pub(crate) const fn name(self) -> &'static str {
@@ -77,6 +107,7 @@ impl AdapterKind {
             Self::Traex => "traex",
             Self::Workbuddy => "workbuddy",
             Self::Kimi => "kimi",
+            Self::Canonical => "canonical",
         }
     }
 }
@@ -102,6 +133,9 @@ pub(crate) fn detect_at(bytes: &[u8], path: Option<&Path>) -> Result<AdapterKind
             return Ok(AdapterKind::Antigravity);
         }
         bail!("unsupported Antigravity trace: the first record is not a transcript step");
+    }
+    if canonical::is_header(&value) {
+        return Ok(AdapterKind::Canonical);
     }
     if dsh::is_header(&value) {
         return Ok(AdapterKind::Dsh);
@@ -164,6 +198,7 @@ pub(crate) fn record_facts(adapter: AdapterKind, value: &Value) -> RecordFacts {
         AdapterKind::Traex => traex::record_facts(value),
         AdapterKind::Workbuddy => workbuddy::record_facts(value),
         AdapterKind::Kimi => kimi::record_facts(value),
+        AdapterKind::Canonical => canonical::record_facts(value),
     }
 }
 
@@ -184,6 +219,7 @@ pub(crate) enum Projector {
     Traex(Box<TraexProjector>),
     Workbuddy(Box<WorkbuddyProjector>),
     Kimi(Box<KimiProjector>),
+    Canonical(Box<CanonicalProjector>),
 }
 
 impl Projector {
@@ -210,6 +246,9 @@ impl Projector {
             AdapterKind::Workbuddy => {
                 Self::Workbuddy(Box::new(WorkbuddyProjector::new(max_text_bytes)))
             }
+            AdapterKind::Canonical => {
+                Self::Canonical(Box::new(CanonicalProjector::new(max_text_bytes)))
+            }
         })
     }
 
@@ -223,6 +262,7 @@ impl Projector {
             Self::Traex(projector) => projector.push(seq, value),
             Self::Workbuddy(projector) => projector.push(seq, value),
             Self::Kimi(projector) => projector.push(seq, value),
+            Self::Canonical(projector) => projector.push(seq, value),
         }
     }
 
@@ -234,9 +274,12 @@ impl Projector {
             Self::Codex(projector) => projector.can_skip_prefix_record(bytes),
             Self::Antigravity(projector) => projector.can_skip_prefix_record(bytes),
             Self::Traex(projector) => projector.can_skip_prefix_record(bytes),
-            Self::Pi(_) | Self::Claude(_) | Self::Dsh(_) | Self::Workbuddy(_) | Self::Kimi(_) => {
-                false
-            }
+            Self::Pi(_)
+            | Self::Claude(_)
+            | Self::Dsh(_)
+            | Self::Workbuddy(_)
+            | Self::Kimi(_)
+            | Self::Canonical(_) => false,
         }
     }
 
@@ -251,6 +294,7 @@ impl Projector {
             Self::Antigravity(_) | Self::Kimi(_) => Vec::new(),
             Self::Traex(projector) => projector.drain_completed(),
             Self::Workbuddy(projector) => projector.drain_completed(),
+            Self::Canonical(projector) => projector.drain_completed(),
         }
     }
 
@@ -264,6 +308,7 @@ impl Projector {
             Self::Traex(projector) => projector.finish(),
             Self::Workbuddy(projector) => projector.finish(),
             Self::Kimi(projector) => vec![projector.finish()],
+            Self::Canonical(projector) => projector.finish(),
         }
     }
 }

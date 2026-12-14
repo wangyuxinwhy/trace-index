@@ -57,5 +57,10 @@
     "capability_id": "render",
     "audience": "all",
     "summary": "Compile traceshow Markdown reports into self-contained, verified HTML with interactive evidence cards and provenance manifests."
+  },
+  {
+    "capability_id": "canonical-trace-v1",
+    "audience": "on_request",
+    "summary": "Index standard trace-index/v1 canonical JSONL exports with open custom Runtime identifiers."
   }
 ]

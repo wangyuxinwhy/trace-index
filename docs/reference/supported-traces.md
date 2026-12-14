@@ -1,11 +1,11 @@
 ---
 title: Supported Trace Formats
-description: Recognized Codex, Pi, Claude Code, Antigravity CLI, DeepSeek Harness (DSH), TraeX, WorkBuddy, and legacy Kimi CLI JSONL Sources and edge-case behavior.
+description: Recognized Codex, Pi, Claude Code, Antigravity CLI, DeepSeek Harness (DSH), TraeX, WorkBuddy, legacy Kimi CLI, and trace-index/v1 canonical JSONL Sources and edge-case behavior.
 ---
 
 # Supported Trace Formats
 
-Trace Index recognizes JSONL Sources written by Codex, Pi, Claude Code, Antigravity CLI, DeepSeek Harness (DSH), TraeX, WorkBuddy, and legacy Kimi CLI. A Source must provide enough Runtime evidence to establish one logical Session identity before domain facts are published.
+Trace Index recognizes JSONL Sources written by Codex, Pi, Claude Code, Antigravity CLI, DeepSeek Harness (DSH), TraeX, WorkBuddy, and legacy Kimi CLI, as well as explicit `trace-index/v1` canonical JSONL exports declaring any valid custom Runtime slug. A Source must provide enough Runtime evidence to establish one logical Session identity before domain facts are published.
 
 ## Common ingestion behavior
 
@@ -76,6 +76,21 @@ The preferred Source is the versioned `wire.jsonl` event log (1.x metadata heade
 Wire turn starts and ends delimit Loops. An end can follow success, cancellation, or failure, so outcome stays absent. Wire events supply timestamps, inputs, steering, exposed reasoning, text, tool calls and ID-correlated outputs. The last assistant text parts before an observed turn end are heuristic final-answer candidates when no subsequent step or tool activity continued the work. A declared `Shell` call with complete command arguments provides shell structure. Fragmented arguments retain their supporting Records. The tool error flag describes the invocation; the process exit code stays absent. Loop usage sums step token reports only when every observed step supplied counts.
 
 Context-only user messages give heuristic request groupings. System prompts, tagged context injections and tagged compaction summaries have separate Runtime roles. Context assistant text is heuristic commentary. Context checkpoints and token-count snapshots remain Records. Context event times, native turn IDs, model identity, working directory and session creation time are unavailable from these mappings.
+
+## Canonical JSONL (`trace-index/v1`)
+
+External exporters, converters, and custom Agent Runtimes that do not have a built-in native Adapter can write standard JSONL files directly in the `trace-index/v1` interchange format and index them through ordinary `[[roots]]` or positional `index sync` paths.
+
+The opening line must declare `"format": "trace-index/v1"`, `"type": "session"`, a lowercase `"runtime"` slug matching `[a-z][a-z0-9_-]{0,63}` (excluding the reserved name `canonical`), and a non-empty `"id"`. Optional session header fields are `"ts"` (RFC 3339 string or integer epoch milliseconds), `"name"`, `"cwd"`, `"forked_from"`, and `"delegated_from"`. Additional exporter metadata fields remain intact in the physical Record.
+
+Subsequent lines carry `"type"` and optional `"ts"`:
+
+- `session_info`: updates session `"name"` or `"cwd"`.
+- `loop_start`: opens an explicit Loop with optional `"id"` and `"model"` (`{id, effort?, context_window?}`).
+- `loop_end`: closes the active Loop with optional `"outcome"` (`completed`, `interrupted`, or `failed`), `"model"`, and `"usage"` (`{input, output, cached?, cache_write?, reasoning?}`).
+- `item`: publishes one domain Item with `"role"` from the public `SemanticRole` vocabulary and role-appropriate fields (`text`, `has_images`, `call_id`, `name`, `args`, `cmd`, `cmd_lang`, `workdir`, `output`, `exit_code`, `failed`, `duration_ms`, `truncated`, `output_tokens`, `representation`, `linked_session_id`, `scope`, and `evidence`). Empty or omitted text still publishes the Item so authorship is preserved; `"evidence": "heuristic"` marks heuristic evidence. When no `loop_start` is emitted, non-session items group into implicit Loops at `human.request` boundaries.
+
+Missing fields remain absent; Trace Index never invents tool activity, reasoning, model identity, token usage, or Loop outcomes. Existing Format 5 databases gain the `canonical` Adapter and open Runtime slug constraints in place on a write-mode open; `session metadata` also accepts any valid custom Runtime slug.
 
 ## Runtime evolution
 

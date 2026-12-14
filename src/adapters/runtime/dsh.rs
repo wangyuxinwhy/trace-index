@@ -287,6 +287,7 @@ impl DshProjector {
             (None, None)
         };
         self.session = Some(SessionProjection {
+            runtime: None,
             session_uuid: value["id"].as_str().unwrap().to_owned(),
             identity_confirmed: true,
             start_seq: seq,

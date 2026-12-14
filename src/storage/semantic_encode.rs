@@ -212,7 +212,8 @@ pub(super) fn normalized_role(role: &str, detail: &ItemDetail) -> Result<Semanti
         | semantic::RUNTIME_APPS
         | semantic::RUNTIME_PERSONALITY
         | semantic::RUNTIME_TOOL_CATALOG => SemanticRole::RuntimeInstructions,
-        semantic::RUNTIME_SESSION_REFERENCE
+        semantic::RUNTIME_CONTEXT
+        | semantic::RUNTIME_SESSION_REFERENCE
         | semantic::RUNTIME_MEMORY
         | semantic::RUNTIME_ENV_CONTEXT
         | semantic::RUNTIME_INTERNAL_CONTEXT

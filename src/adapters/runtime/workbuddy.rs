@@ -156,6 +156,7 @@ impl SessionBuilder {
     fn finish(mut self) -> SessionProjection {
         self.close_loop();
         SessionProjection {
+            runtime: None,
             session_uuid: self.session_uuid,
             identity_confirmed: true,
             start_seq: self.start_seq,

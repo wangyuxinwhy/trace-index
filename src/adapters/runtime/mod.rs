@@ -1,6 +1,7 @@
 //! Concrete Runtime trace adapters.
 
 pub(crate) mod antigravity;
+pub(crate) mod canonical;
 pub(crate) mod claude;
 pub(crate) mod codex;
 pub(crate) mod dsh;

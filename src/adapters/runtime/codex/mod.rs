@@ -399,6 +399,7 @@ impl SessionBuilder {
     fn finish(mut self) -> SessionProjection {
         self.flush_loop();
         SessionProjection {
+            runtime: None,
             session_uuid: self.session_uuid,
             identity_confirmed: self.identity_confirmed,
             start_seq: self.start_seq,

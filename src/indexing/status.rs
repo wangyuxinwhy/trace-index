@@ -88,7 +88,12 @@ struct SourceAdapterLookup {
 
 impl SourceAdapterLookup {
     fn load(connection: &rusqlite::Connection) -> Result<Self> {
-        let mut statement = connection.prepare("SELECT id, adapter FROM trace_sources")?;
+        let mut statement = connection.prepare(
+            "SELECT s.id, COALESCE(ds.runtime, s.adapter)
+               FROM trace_sources s
+               LEFT JOIN session_sources ss ON ss.source_id = s.id
+               LEFT JOIN domain_sessions ds ON ds.id = ss.session_id",
+        )?;
         let mut rows = statement.query([])?;
         let mut entries: Vec<(i64, String)> = Vec::new();
         let mut unique_adapters: BTreeSet<String> = BTreeSet::new();
