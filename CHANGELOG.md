@@ -4,22 +4,22 @@ All notable public changes to Trace Index are documented here.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-14
+
 ### Added
 
-- Add opt-in external `[[roots]]` converter support (`root-converters`: `converter`, `include`, `converter_timeout_secs`, `converter_max_output_bytes`) with managed atomic materialization under `<database>.converted/`, `(size, mtime, command)` incremental skip caching, `config check` validation, and full `index sync` / `index watch` integration while keeping all read and `record verify` commands strictly read-only.
-- Add the `trace-index/v1` canonical JSONL interchange Adapter (`canonical-trace-v1`) and open Format 5 Runtime slug constraints (`[a-z][a-z0-9_-]{0,63}`) across storage, public views, `index status`, and `session metadata`, allowing external exporters and custom Agent Runtimes to index directly without modifying core adapters.
-- Add `trace-index render` (`traceshow`) to compile declarative Markdown reports (`<Claim>`, `<Fold>`, `<TraceItem>`, `<TraceRecord>`, `<TraceRef>`, `<TraceContext>`, `<TraceTable>`) into self-contained, offline-readable, printable HTML backed by verified indexed evidence, `--check` preflight validation, `--from-session` scaffolding, and embedded/sidecar JSON provenance manifests.
-- Add per-Adapter `projection_revision` automatic re-projection (`reprojected_files` in `index sync`, `stale_projection_sources` in `index status`) and project Antigravity CLI `MODEL/GENERIC` steps as heuristic `tool.output` Items paired positionally to `PLANNER_RESPONSE.tool_calls`.
-- Extend `record verify` to accept multiple Record IDs or `--all` using a shared handle-caching batch verifier.
-- Add on-demand capability checks using the existing 24-hour update cache,
-  with installed and verified published support for explicit task requirements.
-- Export the compiled capability inventory through `schema capabilities` and
-  verify it against each native release artifact before recommending upgrades.
-- Index legacy Python Kimi CLI wire and context transcripts, including subagent Sessions, streamed shell calls, and correlated tool results. Existing Format 5 databases gain the `kimi` Runtime on a write-mode open.
+- Add the `trace-index/v1` canonical JSONL interchange Adapter (`canonical-trace-v1`) and open Format 5 Runtime slug constraints (`[a-z][a-z0-9_-]{0,63}`, excluding reserved `canonical`) across storage, public views, `index status`, and `session metadata`, allowing external exporters and custom Agent Runtimes to index directly without modifying core adapters (`PR #59`).
+- Add opt-in external `[[roots]]` converter support (`root-converters`: `converter`, `include`, `converter_timeout_secs`, `converter_max_output_bytes`) with managed atomic materialization under `<database>.converted/`, `(raw_path, size, mtime, command, label)` incremental skip caching, `config check` validation, and full `index sync` / `index watch` integration while keeping all read and `record verify` commands strictly read-only (`PR #60`).
+- Add `@naivezip/pi-swarm` and `pi-subagents-wakeup` support for Pi: auto-discover `~/.pi/agent/swarms`, filter `workers/*.jsonl` while skipping `board.jsonl`/`state.json`/`plan.json` in ingest and `index watch`, populate worker `delegated_from` and default session `name`, classify `swarm(action="add")` and `subagent(command="spawn"|"run")` as searchable `agent.delegation`, and map `pi-swarm-wake` to `runtime.notice` (`PR #58`).
+- Index legacy Python Kimi CLI wire and context transcripts (`kimi`), including subagent Sessions, streamed shell calls, and correlated tool results; existing Format 5 databases upgrade in place on a write-mode open (`PR #55`).
+- Add per-Adapter `projection_revision` automatic re-projection (`reprojected_files` in `index sync`, `stale_projection_sources` in `index status`) and project Antigravity CLI `MODEL/GENERIC` steps as heuristic `tool.output` Items paired positionally to `PLANNER_RESPONSE.tool_calls` (`PR #56`).
+- Extend `record verify` to accept multiple Record IDs or `--all` using a shared handle-caching batch verifier (`PR #56`).
+- Add on-demand capability checks using the existing 24-hour update cache and export the compiled capability inventory through `schema capabilities` (`PR #53`).
 
 ### Fixed
 
-- Project Antigravity CLI `loops.usage` by summing per-step `input_tokens` (uncached), `cache_read_tokens`, and `output_tokens` across `PLANNER_RESPONSE` steps and token-bearing `CHECKPOINT` steps, keeping `loops.usage` `NULL` when any model step in the Loop omits complete counts and preserving bit-exact incremental `O(tail)` append parity.
+- Project Antigravity CLI `loops.usage` by summing per-step `input_tokens` (uncached), `cache_read_tokens`, and `output_tokens` across `PLANNER_RESPONSE` steps and token-bearing `CHECKPOINT` steps, keeping `loops.usage` `NULL` when any model step in the Loop omits complete counts and preserving bit-exact incremental `O(tail)` append parity (`PR #54`).
+- Resolve cross-Runtime projection asymmetries across Antigravity, Pi, Claude Code, and Codex (`PR #57`): eliminate orphan `agent.*` items outside Loops, project Antigravity system-message and delegation-checkpoint loops, expand Pi custom message mappings, attach Claude subagent opening reasoning to Loops, and refine Codex v2 subagent activity and error handling.
 
 ## [0.8.0] - 2026-12-02
 

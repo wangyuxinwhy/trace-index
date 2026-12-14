@@ -4,6 +4,5 @@
   "query-evidence",
   "search-literals",
   "inspect-and-export",
-  "session-metadata",
-  "render-report"
+  "session-metadata"
 ]

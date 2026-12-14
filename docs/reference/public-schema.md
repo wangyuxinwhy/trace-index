@@ -86,7 +86,7 @@ Usage counts native model responses, rather than physical Records or content blo
 
 If Claude or Pi omits a response identity, Trace Index retains each complete usage observation rather than guessing equality from text or token counts. Missing optional counters remain unknown. The accounting scope is a projected Session in a Source: copied history in a different Session is not a globally unique billing ledger. Incomplete streamed responses can expose only intermediate counters; Trace Index does not reconstruct unreported final usage or equate trace counters with an invoice. Filtering by a Loop start timestamp selects whole Loops and differs from filtering individual response timestamps.
 
-After upgrading an Adapter that changes usage accounting, run `trace-index index sync --rebuild` for the affected Sources. Ordinary sync skips unchanged files and does not repair previously indexed projections. Caller-owned Session metadata remains in its independent store.
+When an upgraded Adapter advances its projection revision, ordinary `trace-index index sync` automatically re-projects affected Sources; pass `--rebuild` to force a full re-index explicitly. Caller-owned Session metadata remains in its independent store.
 
 
 ## Semantic SQL encoding

@@ -1,5 +1,5 @@
-use std::io::{self, IsTerminal as _, Read as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::io::{IsTerminal as _, Read as _, Write as _};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -9,7 +9,7 @@ use clap::error::{ContextKind, ErrorKind};
 use super::{
     AssetCommand, Cli, Command, ConfigCommand, DocsCommand, DocsOutput, IndexCommand,
     MAX_SQL_INPUT_BYTES, QueryCommand, QueryFormat, QueryRunArgs, QueryTemplateCommand,
-    RecordCommand, RenderArgs, SchemaCommand, StderrProgress, UpdateArgs, WatchCommand,
+    RecordCommand, SchemaCommand, StderrProgress, UpdateArgs, WatchCommand,
 };
 use crate::indexing::indexer::IndexOptions;
 use crate::indexing::status::status;
@@ -29,7 +29,6 @@ use crate::interface::query::{
     QueryBudget, format_tsv_truncation_notice, parse_cli_query_params, public_schema,
     query_sql_with_params, write_query_tsv,
 };
-use crate::interface::render::{self, RenderOptions, RenderOutcome};
 use crate::interface::template::{TemplateRegistry, execute_template, render_template};
 use crate::interface::update::{self, UpdateOptions};
 use crate::storage::db::{IndexingPolicy, Store};
@@ -119,13 +118,6 @@ fn run_operational(command: Command, loaded: &LoadedConfig) -> Result<()> {
         }
         Command::Record { command } => run_record(&store, command),
         Command::Asset { command } => run_asset(&store, command),
-        Command::Render(args) => {
-            crate::storage::metadata::attach_query(
-                store.connection(),
-                Some(&loaded.effective.metadata_database.path),
-            )?;
-            run_render(&store, database, loaded, args)
-        }
         Command::Docs { .. }
         | Command::Config { .. }
         | Command::Session { .. }
@@ -678,75 +670,6 @@ fn run_record(store: &Store, command: RecordCommand) -> Result<()> {
         )?)?,
     }
     Ok(())
-}
-
-fn run_render(
-    store: &Store,
-    database: &Path,
-    loaded: &LoadedConfig,
-    args: RenderArgs,
-) -> Result<()> {
-    if args.open && args.output.as_deref() == Some(Path::new("-")) {
-        bail!("--open cannot be combined with `-o -` (stdout output)");
-    }
-    let options = RenderOptions {
-        input: args.input,
-        from_session: args.from_session,
-        output: args.output,
-        force: args.force,
-        check: args.check,
-        strict: args.strict,
-        open: args.open,
-        title: args.title,
-        timezone: args.timezone,
-        no_verify: args.no_verify,
-        no_timestamp: args.no_timestamp,
-        manifest: args.manifest,
-        limit: args.limit,
-        max_page_bytes: args.max_page_bytes,
-        config_path: loaded.effective.config_file.path.clone(),
-    };
-    match render::execute(store, database, &options)? {
-        RenderOutcome::Check(report) => {
-            let valid = report.valid;
-            print_envelope(&report)?;
-            if !valid {
-                bail!("render check found diagnostic errors");
-            }
-            Ok(())
-        }
-        RenderOutcome::Rendered {
-            report,
-            stdout_html,
-        } => {
-            if let Some(html) = stdout_html {
-                let mut stdout = io::stdout().lock();
-                stdout.write_all(html.as_bytes())?;
-                stdout.flush()?;
-                eprintln!(
-                    "{}",
-                    serde_json::to_string(&ResponseEnvelope { data: &report })?
-                );
-            } else {
-                print_envelope(&report)?;
-            }
-            Ok(())
-        }
-        RenderOutcome::Scaffolded { report, stdout_mdx } => {
-            if let Some(mdx) = stdout_mdx {
-                let mut stdout = io::stdout().lock();
-                stdout.write_all(mdx.as_bytes())?;
-                stdout.flush()?;
-                eprintln!(
-                    "{}",
-                    serde_json::to_string(&ResponseEnvelope { data: &report })?
-                );
-            } else {
-                print_envelope(&report)?;
-            }
-            Ok(())
-        }
-    }
 }
 
 fn run_asset(store: &Store, command: AssetCommand) -> Result<()> {

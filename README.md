@@ -17,7 +17,7 @@ Trace Index is a local, bounded-memory query plane for Agent trace files. It ind
 Install from crates.io when a Rust toolchain is available:
 
 ```bash
-cargo install trace-index --version 0.8.0 --locked
+cargo install trace-index --version 0.9.0 --locked
 ```
 
 Or install a verified prebuilt binary on Apple Silicon macOS, Intel macOS, or x86-64 Linux:

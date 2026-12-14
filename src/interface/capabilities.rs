@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::adapters::adapter::AdapterKind;
-use crate::interface::{render, template, update};
+use crate::interface::{template, update};
 
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct Capabilities {
@@ -22,7 +22,6 @@ impl Capabilities {
             features: sorted_names([
                 crate::adapters::runtime::canonical::CAPABILITY_ID,
                 crate::indexing::converter::CAPABILITY_ID,
-                render::CAPABILITY_ID,
                 update::agent::CAPABILITY_ID,
             ]),
         }

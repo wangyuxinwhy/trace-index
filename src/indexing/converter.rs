@@ -4,7 +4,7 @@
 //! canonical JSONL during explicit write operations (`index sync` and
 //! `index watch`). Outputs are validated and atomically materialized under a
 //! managed directory beside the index database so all read commands (`query`,
-//! `render`, `record verify`) stay strictly read-only and deterministic without
+//! `record verify`) stay strictly read-only and deterministic without
 //! executing external commands.
 
 use std::collections::BTreeSet;
