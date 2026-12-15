@@ -475,10 +475,10 @@ mod tests {
         let store = crate::storage::db::Store::open(&dir.path().join("doc-sql-check.sqlite"))
             .expect("open format 5 store");
         let conn = store.connection();
-        let has_regex_udfs = conn.prepare("SELECT regexp_extract_all('a', 'a')").is_ok();
 
         let mut prepared_blocks = 0_usize;
         let mut tool_join_blocks = 0_usize;
+        let mut regex_blocks = 0_usize;
 
         for (start_line, sql) in &blocks {
             let trimmed = sql.trim();
@@ -488,8 +488,8 @@ mod tests {
                 "docs/how-to/query-evidence.md:{start_line} ```sql block must be a complete SELECT/WITH query:\n{trimmed}"
             );
 
-            if uses_regex_udf(trimmed) && !has_regex_udfs {
-                continue;
+            if uses_regex_udf(trimmed) {
+                regex_blocks += 1;
             }
 
             conn.prepare(trimmed).unwrap_or_else(|error| {
@@ -528,6 +528,10 @@ mod tests {
         assert!(
             tool_join_blocks >= 2,
             "expected at least 2 tool-call/output LEFT JOIN SQL blocks, got {tool_join_blocks}"
+        );
+        assert!(
+            regex_blocks >= 2,
+            "expected at least 2 regex SQL blocks in docs/how-to/query-evidence.md, got {regex_blocks}"
         );
     }
 }

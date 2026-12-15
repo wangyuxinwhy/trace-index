@@ -1239,7 +1239,7 @@ fn session_loops_maps_loops_with_counts_utc_and_previews() {
 )]
 fn tool_usage_aggregates_multi_runtime_calls_failures_filters_and_uses_indexes() {
     let dir = tempdir().expect("tempdir");
-    let store = Store::open(&dir.path().join("index.sqlite")).expect("open store");
+    let mut store = Store::open(&dir.path().join("index.sqlite")).expect("open store");
     seed_rich_fixture(&store);
     // Extend fixture across codex (2 sessions) and claude (1 session) with both
     // `agent.tool_call` and `agent.tool_call.shell`, passing/failing/unlinked outputs.
@@ -1425,12 +1425,20 @@ fn tool_usage_aggregates_multi_runtime_calls_failures_filters_and_uses_indexes()
     .expect("time window filter");
     assert_eq!(windowed.query.returned, 2);
 
-    // 4. `--render` + `EXPLAIN QUERY PLAN` verifies pre-GROUP-BY `MATERIALIZE tool_rows`
-    // and indexed `items_call_item_id` lookup.
+    // 4. `--render` + `EXPLAIN QUERY PLAN` verifies pre-GROUP-BY `MATERIALIZE tool_rows`,
+    // covering `items_session_role_tool`, and indexed `items_call_item_id` lookup once
+    // planner stats are populated (as `index sync` and index upgrade always do).
+    store
+        .analyze_domain_query_planner()
+        .expect("analyze planner stats");
     for params in [
         vec![],
         vec!["runtime=codex".to_owned()],
         vec!["session=1".to_owned()],
+        vec![
+            "runtime=codex".to_owned(),
+            "include_failures=false".to_owned(),
+        ],
     ] {
         let rendered = render_template(tu, &store, &params).expect("render tool-usage");
         let plan = explain_plan(&store, &rendered.sql, &rendered.params);
@@ -1439,9 +1447,15 @@ fn tool_usage_aggregates_multi_runtime_calls_failures_filters_and_uses_indexes()
             "tool-usage ({params:?}) should materialize narrow tool_rows before GROUP BY; plan:\n{plan}"
         );
         assert!(
-            plan.contains("items_call_item_id"),
-            "tool-usage ({params:?}) should probe items_call_item_id; plan:\n{plan}"
+            plan.contains("USING COVERING INDEX items_session_role_tool"),
+            "tool-usage ({params:?}) should read calls via USING COVERING INDEX items_session_role_tool; plan:\n{plan}"
         );
+        if !params.iter().any(|p| p == "include_failures=false") {
+            assert!(
+                plan.contains("items_call_item_id"),
+                "tool-usage ({params:?}) should probe items_call_item_id; plan:\n{plan}"
+            );
+        }
     }
 
     // 5. Verify `min_format = 2` executes cleanly against a Format 2/3 read-only database.
