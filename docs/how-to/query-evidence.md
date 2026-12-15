@@ -270,10 +270,7 @@ WITH candidates AS (
          json_extract(c.semantic, '$.value.tool_name') AS tool_name,
          CAST(
            COALESCE(
-             (
-               SELECT group_concat(json_extract(cf.value, '$.text.value'), char(10))
-               FROM json_each(c.semantic, '$.value.shell_fragments') AS cf
-             ),
+             json_extract(c.semantic, '$.value.shell_fragments[0].text.value'),
              json_extract(c.semantic, '$.value.arguments')
            ) AS TEXT
          ) AS input_text

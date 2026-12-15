@@ -1829,7 +1829,7 @@ fn search_tool_calls_executes_cleanly_and_uses_indexes() {
             true,
         ),
         (vec!["session=1".to_owned()], "items_session", true),
-        (vec![], "items_role", false),
+        (vec![], "items_occurred", true),
     ] {
         let rendered = render_template(stc, &store, &params).expect("render search-tool-calls");
         let plan = explain_plan(&store, &rendered.sql, &rendered.params);

@@ -25,6 +25,7 @@ trace-index schema get items --compact
 - `items`: Individually queryable Agent program facts. `semantic` is the typed Trace Index meaning; `record_ids` identifies its physical evidence. Common filters on `semantic.role`, `occurred_at`, `semantic.value.tool_name`, and `semantic.value.call_item_id` are index-accelerated.
 - `blobs`: Bounded Semantic text addressable through Item BlobRef values. Blob rows are access data, not independent trace facts.
 - `item_search`: Term-oriented FTS5 candidate index (Format 5+) over pre-tokenized Item semantic text (2+ character CJK terms, words, underscore segments, split code identifiers, and `prefix*` lookups) with `bm25()` ranking. `rowid` is the matching `items.item_id`; query with `item_search(search_query('...'))` and exact-check candidate text via `blobs`. On read-only Format 2/3/4 databases, `item_search` uses legacy trigram indexing (`trigram_query('...')`).
+- `tool_call_search`: Term-oriented FTS5 candidate index (Format 6+) over bounded, pre-tokenized `agent.tool_call` argument string leaves and `agent.tool_call.shell` command text (excludes `tool_name` and `tool.output`) with `bm25()` ranking. `rowid` is the matching `items.item_id`; query with `tool_call_search(search_query('...'))` (or `WHERE tool_call_search MATCH search_query('...')`) and exact-check candidate text against `items.semantic`.
 - `session_metadata`: Caller-owned, uninterpreted Session JSON from the independent metadata database.
 
 <!-- /generated -->

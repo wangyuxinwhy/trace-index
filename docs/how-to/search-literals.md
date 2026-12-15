@@ -235,46 +235,29 @@ WITH candidates AS MATERIALIZED (
   SELECT rowid AS item_id,
          bm25(tool_call_search) AS score
   FROM tool_call_search(search_query('target-token'))
-)
-SELECT c.item_id,
-       c.session_id,
-       json_extract(c.semantic, '$.value.tool_name') AS tool_name,
-       search_snippet(
+), calls AS (
+  SELECT c.item_id,
+         c.session_id,
+         cand.score,
+         json_extract(c.semantic, '$.value.tool_name') AS tool_name,
          CAST(
            COALESCE(
-             (
-               SELECT group_concat(json_extract(cf.value, '$.text.value'), char(10))
-               FROM json_each(c.semantic, '$.value.shell_fragments') AS cf
-             ),
+             json_extract(c.semantic, '$.value.shell_fragments[0].text.value'),
              json_extract(c.semantic, '$.value.arguments')
            ) AS TEXT
-         ),
-         NULL,
-         200,
-         'target-token'
-       ) AS input_preview
-FROM candidates AS cand
-JOIN items AS c ON c.item_id = cand.item_id
-WHERE json_extract(c.semantic, '$.role')
-      IN ('agent.tool_call', 'agent.tool_call.shell')
-  AND instr(
-        lower(
-          COALESCE(
-            CAST(
-              COALESCE(
-                (
-                  SELECT group_concat(json_extract(cf.value, '$.text.value'), char(10))
-                  FROM json_each(c.semantic, '$.value.shell_fragments') AS cf
-                ),
-                json_extract(c.semantic, '$.value.arguments')
-              ) AS TEXT
-            ),
-            ''
-          )
-        ),
-        'target-token'
-      ) > 0
-ORDER BY cand.score, c.item_id
+         ) AS input_text
+  FROM candidates AS cand
+  JOIN items AS c ON c.item_id = cand.item_id
+  WHERE json_extract(c.semantic, '$.role')
+        IN ('agent.tool_call', 'agent.tool_call.shell')
+)
+SELECT item_id,
+       session_id,
+       tool_name,
+       search_snippet(input_text, NULL, 200, 'target-token') AS input_preview
+FROM calls
+WHERE instr(lower(COALESCE(input_text, '')), 'target-token') > 0
+ORDER BY score, item_id
 LIMIT 20;
 ```
 
