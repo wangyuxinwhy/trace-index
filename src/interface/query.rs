@@ -294,6 +294,7 @@ fn explain_query_plan_rows(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlanTarget<'a> {
     PublicRelation(&'static str),
+    AmbiguousPublicRelation,
     Cte(&'a str),
     Subquery,
 }
@@ -308,6 +309,7 @@ enum CallItemIdSeekStatus {
 struct PlanSummaryContext<'a> {
     sql_identifiers: BTreeSet<String>,
     cte_names: BTreeSet<&'a str>,
+    view_internal_subqueries: BTreeSet<&'a str>,
     recursive_parents: BTreeSet<i64>,
     call_item_id_seek: CallItemIdSeekStatus,
     scanned_items: bool,
@@ -323,7 +325,96 @@ impl PlanSummaryContext<'_> {
     }
 }
 
+fn is_synthetic_subquery_name(name: &str) -> bool {
+    name.starts_with('(') || name.eq_ignore_ascii_case("SUBQUERY")
+}
+
+fn is_view_internal_table(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "item_records" | "session_sources" | "session_parents"
+    )
+}
+
+fn collect_view_internal_subqueries(rows: &[(i64, i64, String)]) -> BTreeSet<&str> {
+    let parent_by_id: BTreeMap<i64, i64> =
+        rows.iter().map(|(id, parent, _)| (*id, *parent)).collect();
+    let detail_by_id: BTreeMap<i64, &str> = rows
+        .iter()
+        .map(|(id, _, detail)| (*id, detail.as_str()))
+        .collect();
+    let mut children_by_parent: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for (id, parent, _) in rows {
+        children_by_parent.entry(*parent).or_default().push(*id);
+    }
+
+    let mut internal = BTreeSet::new();
+    for (id, parent, detail) in rows {
+        let Some(name) = detail
+            .strip_prefix("MATERIALIZE ")
+            .or_else(|| detail.strip_prefix("CO-ROUTINE "))
+            .and_then(|rest| rest.split_whitespace().next())
+        else {
+            continue;
+        };
+        if !is_synthetic_subquery_name(name) {
+            continue;
+        }
+        // Public views (`items.record_ids`, `sessions.source_ids`, `forked_from`,
+        // `delegated_from`) expand into correlated scalar subqueries backed solely
+        // by private normalization tables (`item_records`, `session_sources`,
+        // `session_parents`). Never surface those view-internal subqueries as
+        // caller CTEs or subqueries.
+        let mut under_correlated_scalar = false;
+        let mut cursor = *parent;
+        while let Some(&anc_detail) = detail_by_id.get(&cursor) {
+            if anc_detail.starts_with("CORRELATED SCALAR SUBQUERY") {
+                under_correlated_scalar = true;
+                break;
+            }
+            let Some(&next) = parent_by_id.get(&cursor) else {
+                break;
+            };
+            if next == cursor {
+                break;
+            }
+            cursor = next;
+        }
+        if !under_correlated_scalar {
+            continue;
+        }
+
+        let mut stack = vec![*id];
+        let mut saw_table = false;
+        let mut all_view_internal = true;
+        while let Some(node) = stack.pop() {
+            if let Some(children) = children_by_parent.get(&node) {
+                for &child in children {
+                    stack.push(child);
+                    if let Some(&child_detail) = detail_by_id.get(&child)
+                        && let Some(rest) = child_detail
+                            .strip_prefix("SEARCH ")
+                            .or_else(|| child_detail.strip_prefix("SCAN "))
+                        && let Some(target) = rest.split_whitespace().next()
+                    {
+                        saw_table = true;
+                        if !is_view_internal_table(target) {
+                            all_view_internal = false;
+                        }
+                    }
+                }
+            }
+        }
+        if saw_table && all_view_internal {
+            internal.insert(name);
+        }
+    }
+    internal
+}
+
 fn summarize_timeout_plan(sql: &str, rows: &[(i64, i64, String)]) -> Vec<String> {
+    let sql_identifiers = collect_sql_identifiers(sql);
+    let view_internal_subqueries = collect_view_internal_subqueries(rows);
     let mut cte_names: BTreeSet<&str> = BTreeSet::new();
     let mut recursive_parents: BTreeSet<i64> = BTreeSet::new();
 
@@ -333,6 +424,8 @@ fn summarize_timeout_plan(sql: &str, rows: &[(i64, i64, String)]) -> Vec<String>
             .or_else(|| detail.strip_prefix("CO-ROUTINE "))
             .and_then(|rest| rest.split_whitespace().next())
             && !is_private_storage_name(name)
+            && !is_synthetic_subquery_name(name)
+            && sql_identifiers.contains(&name.to_ascii_lowercase())
         {
             cte_names.insert(name);
         }
@@ -350,8 +443,9 @@ fn summarize_timeout_plan(sql: &str, rows: &[(i64, i64, String)]) -> Vec<String>
         CallItemIdSeekStatus::NotApplicable
     };
     let mut ctx = PlanSummaryContext {
-        sql_identifiers: collect_sql_identifiers(sql),
+        sql_identifiers,
         cte_names,
+        view_internal_subqueries,
         recursive_parents,
         call_item_id_seek,
         scanned_items: false,
@@ -371,7 +465,7 @@ fn summarize_plan_row(id: i64, detail: &str, ctx: &mut PlanSummaryContext<'_>) {
         .strip_prefix("MATERIALIZE ")
         .and_then(|rest| rest.split_whitespace().next())
     {
-        if !is_private_storage_name(name) {
+        if ctx.cte_names.contains(name) {
             if ctx.recursive_parents.contains(&id) {
                 ctx.push(format!("materializes recursive CTE `{name}`"));
             } else {
@@ -379,6 +473,8 @@ fn summarize_plan_row(id: i64, detail: &str, ctx: &mut PlanSummaryContext<'_>) {
                     "materializes CTE `{name}` (prevents index seeks into it)"
                 ));
             }
+        } else if is_synthetic_subquery_name(name) && !ctx.view_internal_subqueries.contains(name) {
+            ctx.push("materializes a subquery (prevents index seeks into it)".to_owned());
         }
         return;
     }
@@ -387,7 +483,7 @@ fn summarize_plan_row(id: i64, detail: &str, ctx: &mut PlanSummaryContext<'_>) {
         .strip_prefix("CO-ROUTINE ")
         .and_then(|rest| rest.split_whitespace().next())
     {
-        if ctx.recursive_parents.contains(&id) && !is_private_storage_name(name) {
+        if ctx.recursive_parents.contains(&id) && ctx.cte_names.contains(name) {
             ctx.push(format!("executes recursive CTE `{name}`"));
         }
         return;
@@ -424,7 +520,12 @@ fn summarize_scan_row(rest: &str, ctx: &mut PlanSummaryContext<'_>) {
     let is_left_join = rest.contains("LEFT-JOIN");
     let is_index_scan = rest.contains("USING INDEX") || rest.contains("USING COVERING INDEX");
     let target_token = rest.split_whitespace().next().unwrap_or_default();
-    match translate_plan_target(target_token, &ctx.sql_identifiers, &ctx.cte_names) {
+    match translate_plan_target(
+        target_token,
+        &ctx.sql_identifiers,
+        &ctx.cte_names,
+        &ctx.view_internal_subqueries,
+    ) {
         Some(PlanTarget::PublicRelation(relation)) => {
             if relation == "items" {
                 ctx.scanned_items = true;
@@ -445,6 +546,13 @@ fn summarize_scan_row(rest: &str, ctx: &mut PlanSummaryContext<'_>) {
                 ctx.push(format!("full scan of `{relation}`"));
             }
         }
+        Some(PlanTarget::AmbiguousPublicRelation) => {
+            if is_index_scan {
+                ctx.push("full index scan of a public relation".to_owned());
+            } else {
+                ctx.push("full scan of a public relation".to_owned());
+            }
+        }
         Some(PlanTarget::Cte(name)) => {
             ctx.push(format!("full scan of CTE `{name}`"));
         }
@@ -461,7 +569,12 @@ fn summarize_automatic_index_row(rest: &str, ctx: &mut PlanSummaryContext<'_>) {
     }
     let target_token = rest.split_whitespace().next().unwrap_or_default();
     let is_left_join = rest.contains("LEFT-JOIN");
-    match translate_plan_target(target_token, &ctx.sql_identifiers, &ctx.cte_names) {
+    match translate_plan_target(
+        target_token,
+        &ctx.sql_identifiers,
+        &ctx.cte_names,
+        &ctx.view_internal_subqueries,
+    ) {
         Some(PlanTarget::PublicRelation("items"))
             if is_left_join && ctx.call_item_id_seek == CallItemIdSeekStatus::MissingSeek =>
         {
@@ -475,6 +588,11 @@ fn summarize_automatic_index_row(rest: &str, ctx: &mut PlanSummaryContext<'_>) {
             ctx.push(format!(
                 "builds a transient automatic index on `{relation}` at query time"
             ));
+        }
+        Some(PlanTarget::AmbiguousPublicRelation) => {
+            ctx.push(
+                "builds a transient automatic index on a public relation at query time".to_owned(),
+            );
         }
         _ => {
             ctx.push("builds a transient automatic index at query time".to_owned());
@@ -528,8 +646,12 @@ fn translate_plan_target<'a>(
     token: &'a str,
     sql_identifiers: &BTreeSet<String>,
     cte_names: &BTreeSet<&'a str>,
+    view_internal_subqueries: &BTreeSet<&'a str>,
 ) -> Option<PlanTarget<'a>> {
-    if token.eq_ignore_ascii_case("SUBQUERY") {
+    if view_internal_subqueries.contains(token) {
+        return None;
+    }
+    if is_synthetic_subquery_name(token) {
         return Some(PlanTarget::Subquery);
     }
     if let Some(&cte) = cte_names.get(token) {
@@ -558,7 +680,7 @@ fn translate_plan_target<'a>(
             Some(PlanTarget::PublicRelation("sources"))
         }
         "s" if sql_identifiers.contains("sessions") && sql_identifiers.contains("sources") => {
-            Some(PlanTarget::PublicRelation("sessions/sources"))
+            Some(PlanTarget::AmbiguousPublicRelation)
         }
         _ => None,
     }
@@ -1572,6 +1694,38 @@ mod tests {
             "{join_findings}"
         );
         assert_no_private_storage_names(&join_findings);
+
+        // Selecting view-derived columns (`items.record_ids`, `sessions.source_ids`)
+        // expands to internal correlated scalar subqueries (`(subquery-N)` over
+        // `item_records`/`session_sources`); those must never appear as caller CTEs
+        // or `(subquery-N)` findings, and ambiguous `s` aliases must never emit
+        // non-relation labels like `sessions/sources`.
+        let view_columns_sql = "SELECT i.item_id, i.record_ids, s.source_ids, s.name, src.locator
+             FROM items i
+             JOIN sessions s ON s.session_id = i.session_id
+             JOIN sources src ON src.source_id = json_extract(s.source_ids, '$[0]')
+            ORDER BY length(i.semantic) DESC
+            LIMIT 5";
+        let view_rows = super::explain_query_plan_rows(
+            &store,
+            view_columns_sql,
+            &std::collections::BTreeMap::new(),
+        )
+        .expect("explain view columns query");
+        let view_findings = super::summarize_timeout_plan(view_columns_sql, &view_rows).join("\n");
+        assert!(
+            !view_findings.contains("subquery-"),
+            "view-internal correlated subquery leaked into findings: {view_findings}"
+        );
+        assert!(
+            !view_findings.contains("CTE"),
+            "view-internal subquery mislabeled as CTE: {view_findings}"
+        );
+        assert!(
+            !view_findings.contains("sessions/sources"),
+            "ambiguous alias emitted fake relation label: {view_findings}"
+        );
+        assert_no_private_storage_names(&view_findings);
     }
 
     #[test]

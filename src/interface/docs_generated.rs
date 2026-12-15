@@ -472,9 +472,18 @@ mod tests {
         );
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = crate::storage::db::Store::open(&dir.path().join("doc-sql-check.sqlite"))
-            .expect("open format 5 store");
-        let conn = store.connection();
+        let db_path = dir.path().join("doc-sql-check.sqlite");
+        {
+            let _store = crate::storage::db::Store::open(&db_path).expect("open format 5 store");
+        }
+        let reader = crate::storage::db::Store::open_read_only(&db_path)
+            .expect("open format 5 store read-only");
+        let budget = crate::interface::query::QueryBudget {
+            limit: 200,
+            max_cell_bytes: 65_536,
+            max_output_bytes: 65_536,
+            timeout: std::time::Duration::from_secs(5),
+        };
 
         let mut prepared_blocks = 0_usize;
         let mut tool_join_blocks = 0_usize;
@@ -492,24 +501,22 @@ mod tests {
                 regex_blocks += 1;
             }
 
-            conn.prepare(trimmed).unwrap_or_else(|error| {
-                panic!(
-                    "docs/how-to/query-evidence.md:{start_line} failed to prepare against Format 5 schema: {error}\n{trimmed}"
-                )
-            });
+            // Prepare and plan through the public read-only query interface so every
+            // example is checked against the read-only authorizer as well as Format 5 schema.
+            let explain_sql = format!("EXPLAIN QUERY PLAN {trimmed}");
+            let explain_report = crate::interface::query::query_sql(&reader, &explain_sql, budget)
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "docs/how-to/query-evidence.md:{start_line} failed read-only authorizer / EXPLAIN QUERY PLAN against Format 5 schema: {error:#}\n{trimmed}"
+                    )
+                });
             prepared_blocks += 1;
 
-            let explain_sql = format!("EXPLAIN QUERY PLAN {trimmed}");
-            let mut stmt = conn.prepare(&explain_sql).unwrap_or_else(|error| {
-                panic!(
-                    "docs/how-to/query-evidence.md:{start_line} EXPLAIN QUERY PLAN failed: {error}\n{trimmed}"
-                )
-            });
-            let plan = stmt
-                .query_map([], |row| row.get::<_, String>(3))
-                .expect("execute EXPLAIN QUERY PLAN")
-                .collect::<Result<Vec<_>, _>>()
-                .expect("read EXPLAIN QUERY PLAN rows")
+            let plan = explain_report
+                .rows
+                .iter()
+                .filter_map(|row| row.get("detail").and_then(serde_json::Value::as_str))
+                .collect::<Vec<_>>()
                 .join("\n");
 
             if trimmed.contains("call_item_id") && trimmed.contains("LEFT JOIN") {

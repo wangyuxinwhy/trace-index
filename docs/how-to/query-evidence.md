@@ -264,8 +264,14 @@ Join tool calls directly to `tool.output` Items so SQLite probes the `call_item_
 SELECT json_extract(c.semantic, '$.value.tool_name') AS tool_name,
        COUNT(DISTINCT c.item_id) AS calls,
        COUNT(o.item_id) AS outputs,
-       SUM(json_extract(o.semantic, '$.value.failed') IS NOT NULL) AS outcomes_reported,
-       SUM(json_extract(o.semantic, '$.value.failed') = 1) AS reported_failures,
+       SUM(
+         json_extract(o.semantic, '$.value.failed') IS NOT NULL
+         OR json_extract(o.semantic, '$.value.exit_code') IS NOT NULL
+       ) AS outcomes_reported,
+       SUM(
+         json_extract(o.semantic, '$.value.failed') = 1
+         OR json_extract(o.semantic, '$.value.exit_code') <> 0
+       ) AS reported_failures,
        ROUND(AVG(json_extract(o.semantic, '$.value.duration_ms')), 1) AS average_duration_ms
 FROM items AS c
 LEFT JOIN items AS o
@@ -354,8 +360,8 @@ LIMIT 20;
 Read-only SQL connections register linear-time regular expression helpers (`REGEXP`, `regexp_extract`, and `regexp_extract_all`) backed by Rust's `regex` engine (no catastrophic backtracking). Narrow candidates first using indexed filters such as `runtime`, `session_id`, `semantic.role`, `occurred_at`, or `item_search`, then apply regex matching or extraction to the scoped text:
 
 - `text REGEXP pattern` returns `1` on match, `0` otherwise, or `NULL` when either operand is `NULL`.
-- `regexp_extract(text, pattern[, group])` returns the first match (group `0` by default, or the specified capture group) as text, or `NULL` when unmatched or given `NULL`.
-- `regexp_extract_all(text, pattern[, group])` returns a JSON array of all non-overlapping matches (`'[]'` on no match, `NULL` on `NULL` input) so you can unnest and aggregate extracted tokens directly with `json_each(...)`.
+- `regexp_extract(text, pattern[, group])` returns the first match (group `0` by default, or the specified capture group) as text, or `NULL` when unmatched (including when an optional capture group did not participate) or given `NULL`.
+- `regexp_extract_all(text, pattern[, group])` returns a JSON array of non-overlapping matches (up to 10,000 matches per call, raising a SQL error if exceeded; `'[]'` on no match, `NULL` on `NULL` input) so you can unnest and aggregate extracted tokens directly with `json_each(...)`. When `group > 0`, matches where that optional capture group did not participate are skipped.
 
 For boolean filtering without extraction, use `text REGEXP pattern`:
 

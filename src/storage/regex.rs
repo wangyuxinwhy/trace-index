@@ -148,7 +148,7 @@ fn read_text_arg<'a>(
         ValueRef::Integer(number) => Ok(Some(Cow::Owned(number.to_string()))),
         ValueRef::Real(number) => Ok(Some(Cow::Owned(number.to_string()))),
         ValueRef::Blob(_) => Err(invalid_input(format!(
-            "{fn_name} text must be TEXT, got BLOB; read blobs.text or decode with blob_text()"
+            "{fn_name} text must be TEXT, got BLOB; read text through `blobs.text`"
         ))),
     }
 }
@@ -548,6 +548,19 @@ mod tests {
             cap_err.to_string().contains("exceeded maximum"),
             "{cap_err}"
         );
+
+        // BLOB operands fail clearly and point only to public `blobs.text` (never private helpers).
+        let blob_err = conn
+            .query_row("SELECT x'deadbeef' REGEXP 'a'", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect_err("reject BLOB operand");
+        let blob_msg = blob_err.to_string();
+        assert!(
+            blob_msg.contains("read text through `blobs.text`"),
+            "{blob_msg}"
+        );
+        assert!(!blob_msg.contains("blob_text"), "{blob_msg}");
     }
 
     #[test]
