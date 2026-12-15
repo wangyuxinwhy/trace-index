@@ -242,6 +242,12 @@ CREATE INDEX IF NOT EXISTS items_loop ON domain_items(loop_id, loop_position, id
 CREATE INDEX IF NOT EXISTS items_role ON domain_items(json_extract(semantic, '$.role'), id);
 CREATE INDEX IF NOT EXISTS items_role_occurred ON domain_items(json_extract(semantic, '$.role'), occurred_at, source_id);
 CREATE INDEX IF NOT EXISTS items_occurred ON domain_items(occurred_at, id);
+-- Covering partial index for tool-call -> tool.output lookups and failure
+-- aggregations. `$.role` adds no selectivity (only `tool.output` carries
+-- `call_item_id`), but including it keeps natural SQL with
+-- `json_extract(o.semantic, '$.role') = 'tool.output'` index-covered with zero
+-- table lookups; placing `id` before `failed`/`exit_code` preserves
+-- `ORDER BY out.item_id DESC` without a temp B-tree sort.
 CREATE INDEX IF NOT EXISTS items_call_item_id
     ON domain_items(
         json_extract(semantic, '$.value.call_item_id'),
@@ -715,22 +721,23 @@ mod tests {
         connection
             .execute_batch(CREATE_SECONDARY_INDEXES)
             .expect("create indexes");
-        // Seed multi-runtime sqlite_stat1 matching a 2.66M-item corpus with
-        // accurate low-cardinality role and runtime statistics.
+        // Seed sqlite_stat1 with exact ANALYZE measurements from a real
+        // 5.07 GiB / 2.66M-item multi-runtime corpus (~531 items/session).
         connection
             .execute_batch(
                 "ANALYZE;
-                 INSERT INTO sqlite_stat1 VALUES ('domain_sessions', 'sqlite_autoindex_domain_sessions_1', '5898 1475 1');
-                 INSERT INTO sqlite_stat1 VALUES ('domain_items', 'items_call_item_id', '819167 1 1 1 1 1');
-                 INSERT INTO sqlite_stat1 VALUES ('domain_items', 'items_loop', '2662064 29 2 1');
-                 INSERT INTO sqlite_stat1 VALUES ('domain_items', 'items_occurred', '2662064 3 1');
-                 INSERT INTO sqlite_stat1 VALUES ('domain_items', 'items_role', '2662064 156592 1');
-                 INSERT INTO sqlite_stat1 VALUES ('domain_items', 'items_role_occurred', '2662064 156592 1 1');
-                 INSERT INTO sqlite_stat1 VALUES ('domain_items', 'items_session', '2662064 37 1 1');
-                 INSERT INTO sqlite_stat1 VALUES ('domain_items', 'items_session_item_order', '2662064 37');
-                 INSERT INTO sqlite_stat1 VALUES ('domain_items', 'items_session_role_tool', '2662064 13 4 4 2');
-                 INSERT INTO sqlite_stat1 VALUES ('domain_items', 'items_source', '2662064 37 1');
-                 INSERT INTO sqlite_stat1 VALUES ('domain_items', 'items_tool_name', '731660 134 1 1');
+                 INSERT INTO sqlite_stat1 VALUES ('domain_sessions', 'sqlite_autoindex_domain_sessions_1', '5900 1475 1');
+                 INSERT INTO sqlite_stat1 VALUES ('domain_items', 'items_call_item_id', '819348 1 1 1 1 1');
+                 INSERT INTO sqlite_stat1 VALUES ('domain_items', 'items_loop', '2662575 42 1 1');
+                 INSERT INTO sqlite_stat1 VALUES ('domain_items', 'items_loop_position', '2644097 41 1');
+                 INSERT INTO sqlite_stat1 VALUES ('domain_items', 'items_occurred', '2662575 2 1');
+                 INSERT INTO sqlite_stat1 VALUES ('domain_items', 'items_role', '2662575 156623 1');
+                 INSERT INTO sqlite_stat1 VALUES ('domain_items', 'items_role_occurred', '2662575 156623 1 1');
+                 INSERT INTO sqlite_stat1 VALUES ('domain_items', 'items_session', '2662575 531 2 1');
+                 INSERT INTO sqlite_stat1 VALUES ('domain_items', 'items_session_item_order', '2662575 531');
+                 INSERT INTO sqlite_stat1 VALUES ('domain_items', 'items_session_role_tool', '2662575 531 71 61 1');
+                 INSERT INTO sqlite_stat1 VALUES ('domain_items', 'items_source', '2662575 531 1');
+                 INSERT INTO sqlite_stat1 VALUES ('domain_items', 'items_tool_name', '810404 5263 1 1');
                  ANALYZE sqlite_master;",
             )
             .expect("seed realistic sqlite_stat1");
@@ -878,6 +885,63 @@ mod tests {
                 .any(|step| step.contains("items_role ")),
             "must not fall back to items_role: {join_group_plan:?}"
         );
+    }
+
+    #[test]
+    fn materialized_tool_usage_projection_uses_covering_indexes_for_single_and_all_runtimes() {
+        let connection = open_schema_with_realistic_stats();
+
+        // Covering MATERIALIZED projection before GROUP BY (with outcome
+        // coverage columns) achieves USING COVERING INDEX items_session_role_tool
+        // and SEARCH items_call_item_id on both runtime-scoped and all-runtime runs.
+        for filter in ["WHERE s.runtime = 'pi' AND ", "WHERE "] {
+            let mat_plan = explain_plan(
+                &connection,
+                &format!(
+                    "WITH rows AS MATERIALIZED (
+                         SELECT s.runtime,
+                                c.session_id,
+                                json_extract(c.semantic, '$.role') AS call_role,
+                                json_extract(c.semantic, '$.value.tool_name') AS tool_name,
+                                c.occurred_at,
+                                CASE WHEN o.item_id IS NOT NULL THEN 1 ELSE 0 END AS has_output,
+                                CASE WHEN json_extract(o.semantic, '$.value.failed') IS NOT NULL
+                                       OR json_extract(o.semantic, '$.value.exit_code') IS NOT NULL
+                                     THEN 1 ELSE 0 END AS outcome_reported,
+                                CASE WHEN json_extract(o.semantic, '$.value.failed') = 1
+                                       OR json_extract(o.semantic, '$.value.exit_code') <> 0
+                                     THEN 1 ELSE 0 END AS is_failed
+                           FROM sessions s
+                           JOIN items c ON c.session_id = s.session_id
+                           LEFT JOIN items o
+                             ON json_extract(o.semantic, '$.role') = 'tool.output'
+                            AND json_extract(o.semantic, '$.value.call_item_id') = +c.item_id
+                          {filter}json_extract(c.semantic, '$.role') IN ('agent.tool_call', 'agent.tool_call.shell')
+                     )
+                     SELECT runtime, call_role, tool_name,
+                            COUNT(*) AS calls,
+                            COUNT(DISTINCT session_id) AS sessions,
+                            SUM(has_output) AS calls_with_output,
+                            SUM(outcome_reported) AS outcomes_reported,
+                            SUM(is_failed) AS failed_calls,
+                            MAX(occurred_at) AS last_occurred_at
+                       FROM rows
+                      GROUP BY runtime, call_role, tool_name"
+                ),
+            );
+            assert!(
+                mat_plan
+                    .iter()
+                    .any(|step| step.contains("USING COVERING INDEX items_session_role_tool")),
+                "expected COVERING INDEX items_session_role_tool ({filter}): {mat_plan:?}"
+            );
+            assert!(
+                mat_plan
+                    .iter()
+                    .any(|step| step.contains("SEARCH") && step.contains("items_call_item_id")),
+                "expected SEARCH items_call_item_id ({filter}): {mat_plan:?}"
+            );
+        }
     }
 
     #[test]

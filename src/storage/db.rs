@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::functions::FunctionFlags;
@@ -366,69 +366,38 @@ impl Store {
         Ok(exists.is_some())
     }
 
-    /// Runs `SQLite`'s bounded `PRAGMA optimize(0x10002)` to populate missing
-    /// `sqlite_stat1` entries and refresh tables that grew substantially, then
-    /// refreshes exact statistics for low-cardinality `domain_sessions` and
-    /// `domain_items` role indexes so `analysis_limit` truncation cannot mislead
-    /// multi-runtime joins away from `items_session_role_tool`.
+    /// Runs `SQLite`'s bounded `PRAGMA optimize(0x10002)` on steady-state
+    /// incremental syncs to refresh tables that grew substantially with
+    /// sub-millisecond no-op cost when nothing changed.
     pub(crate) fn optimize_query_planner(&mut self) -> Result<()> {
-        let planned = planned_optimize_tables(&self.connection)?;
-        let planned_sessions = planned
-            .iter()
-            .any(|sql| sql.contains("\"domain_sessions\""));
-        let planned_items = planned.iter().any(|sql| sql.contains("\"domain_items\""));
-
         self.connection
             .execute_batch(&format!(
                 "PRAGMA analysis_limit = {QUERY_PLANNER_ANALYSIS_LIMIT};
                  PRAGMA optimize(0x10002);
                  PRAGMA analysis_limit = 0;"
             ))
-            .context("failed to refresh SQLite query planner statistics")?;
+            .context("failed to refresh SQLite query planner statistics")
+    }
 
-        if !self.has_query_planner_stats()? {
-            return Ok(());
-        }
-
-        let stats = load_query_planner_stats(&self.connection)?;
-        let targets = [
-            (
-                "domain_sessions",
-                "sqlite_autoindex_domain_sessions_1",
-                "domain_sessions",
-                planned_sessions,
-                None,
-            ),
-            (
-                "domain_items",
-                "items_role",
-                "items_role",
-                planned_items,
-                Some(32_u64),
-            ),
-            (
-                "domain_items",
-                "items_role_occurred",
-                "items_role_occurred",
-                planned_items,
-                Some(32_u64),
-            ),
-        ];
-        for (table, stat_index, analyze_target, was_planned, max_distinct) in targets {
-            let needs_exact = was_planned
-                || match stats.get(&(table.to_owned(), stat_index.to_owned())) {
-                    Some(stat) => stat_looks_truncated(stat, max_distinct),
-                    None => stats.keys().any(|(tbl, _)| tbl == table),
-                };
-            if needs_exact {
-                self.connection
-                    .execute_batch(&format!("ANALYZE {analyze_target};"))
-                    .with_context(|| {
-                        format!("failed to refresh exact SQLite statistics for {analyze_target}")
-                    })?;
-            }
-        }
-        Ok(())
+    /// Runs an exact `ANALYZE` on `domain_sessions` and `domain_items` after a
+    /// cold build or secondary-index upgrade, followed by bounded
+    /// `PRAGMA optimize(0x10002)` for the remaining tables.
+    ///
+    /// Exact `ANALYZE` prevents `analysis_limit` from underestimating
+    /// low-cardinality `items_role` and `domain_sessions` fan-out so
+    /// multi-runtime joins pick `items_session_role_tool`, while steady-state
+    /// incremental syncs keep using bounded [`Self::optimize_query_planner`].
+    pub(crate) fn analyze_domain_query_planner(&mut self) -> Result<()> {
+        self.connection
+            .execute_batch(&format!(
+                "PRAGMA analysis_limit = 0;
+                 ANALYZE domain_sessions;
+                 ANALYZE domain_items;
+                 PRAGMA analysis_limit = {QUERY_PLANNER_ANALYSIS_LIMIT};
+                 PRAGMA optimize(0x10002);
+                 PRAGMA analysis_limit = 0;"
+            ))
+            .context("failed to analyze domain tables for SQLite query planner")
     }
 
     /// Ensures every secondary query index exists with its current covering
@@ -438,13 +407,17 @@ impl Store {
     /// without acquiring a write lock. When an index is missing (interrupted
     /// cold build or newly added index) or carries a narrower pre-upgrade
     /// definition (such as the older 1-column `items_call_item_id`), the
-    /// upgrade runs atomically under an `IMMEDIATE` transaction and refreshes
-    /// `sqlite_stat1` on non-empty databases.
+    /// upgrade runs atomically under an `IMMEDIATE` transaction, prints a
+    /// stderr progress notice on non-empty databases, and runs exact domain
+    /// `ANALYZE` so `sqlite_stat1` reflects the new indexes immediately.
     fn ensure_secondary_indexes(&mut self) -> Result<()> {
         if !secondary_indexes_need_maintenance(&self.connection)? {
             return Ok(());
         }
 
+        let non_empty = !self.is_empty()?;
+        let started = Instant::now();
+        let mut announced = false;
         let mut changed = false;
         {
             let transaction = self
@@ -459,6 +432,13 @@ impl Store {
                         needs_create = true;
                     }
                     Some(sql) if secondary_index_needs_upgrade(name, sql) => {
+                        if non_empty && !announced {
+                            eprintln!(
+                                "trace-index: upgrading query indexes on {} (one-time in-place maintenance)...",
+                                self.path.display()
+                            );
+                            announced = true;
+                        }
                         transaction
                             .execute_batch(&format!("DROP INDEX IF EXISTS \"{name}\";"))
                             .with_context(|| {
@@ -470,6 +450,13 @@ impl Store {
                 }
             }
             if needs_create {
+                if non_empty && !announced {
+                    eprintln!(
+                        "trace-index: upgrading query indexes on {} (one-time in-place maintenance)...",
+                        self.path.display()
+                    );
+                    announced = true;
+                }
                 transaction
                     .execute_batch(CREATE_SECONDARY_INDEXES)
                     .context("failed to repair or upgrade secondary indexes")?;
@@ -480,8 +467,14 @@ impl Store {
                 .context("failed to commit secondary index maintenance")?;
         }
 
-        if changed && !self.is_empty()? {
-            self.optimize_query_planner()?;
+        if changed && non_empty {
+            self.analyze_domain_query_planner()?;
+            if announced {
+                eprintln!(
+                    "trace-index: query indexes ready ({:.1}s)",
+                    started.elapsed().as_secs_f64()
+                );
+            }
         }
         Ok(())
     }
@@ -646,60 +639,6 @@ fn secondary_indexes_need_maintenance(connection: &Connection) -> Result<bool> {
             .get(name)
             .is_none_or(|sql| secondary_index_needs_upgrade(name, sql))
     }))
-}
-
-fn planned_optimize_tables(connection: &Connection) -> Result<Vec<String>> {
-    let mut statement = connection
-        .prepare("PRAGMA optimize(0x10003)")
-        .context("failed to inspect planned SQLite optimize actions")?;
-    let rows = statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .context("failed to query planned SQLite optimize actions")?;
-    let mut planned = Vec::new();
-    for row in rows {
-        planned.push(row.context("failed to read planned SQLite optimize action")?);
-    }
-    Ok(planned)
-}
-
-fn load_query_planner_stats(connection: &Connection) -> Result<HashMap<(String, String), String>> {
-    let mut statement = connection
-        .prepare("SELECT tbl, COALESCE(idx, ''), stat FROM sqlite_stat1")
-        .context("failed to inspect sqlite_stat1")?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
-                row.get::<_, String>(2)?,
-            ))
-        })
-        .context("failed to query sqlite_stat1")?;
-    let mut stats = HashMap::new();
-    for row in rows {
-        let (key, value) = row.context("failed to read sqlite_stat1 row")?;
-        stats.insert(key, value);
-    }
-    Ok(stats)
-}
-
-/// Detects `sqlite_stat1` selectivity entries that were capped by
-/// [`QUERY_PLANNER_ANALYSIS_LIMIT`] (for example, `items_role` reporting ~401
-/// rows per role on a multi-million-row corpus with ~15 distinct roles).
-fn stat_looks_truncated(stat: &str, max_expected_distinct: Option<u64>) -> bool {
-    let mut parts = stat.split_whitespace();
-    let Some(total) = parts.next().and_then(|part| part.parse::<u64>().ok()) else {
-        return false;
-    };
-    let Some(avg_per_key) = parts.next().and_then(|part| part.parse::<u64>().ok()) else {
-        return false;
-    };
-    let cap = u64::from(QUERY_PLANNER_ANALYSIS_LIMIT) + 1;
-    if avg_per_key == cap && total > cap {
-        return true;
-    }
-    max_expected_distinct.is_some_and(|max_distinct| {
-        avg_per_key <= cap && total > avg_per_key.saturating_mul(max_distinct)
-    })
 }
 
 pub(super) fn register_query_functions(connection: &Connection, storage_format: u32) -> Result<()> {
@@ -1773,9 +1712,16 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("read items_role stat1");
+        let avg_per_role: u64 = items_role_stat
+            .split_whitespace()
+            .nth(1)
+            .and_then(|part| part.parse().ok())
+            .expect("parse items_role avg_per_key");
+        // Fixture has 1280 items across 3 roles (~427/role), exceeding the 401
+        // cap that analysis_limit=400 would otherwise record.
         assert!(
-            !super::stat_looks_truncated(&items_role_stat, Some(32)),
-            "expected uncapped items_role stat1 after upgrade, got: {items_role_stat}"
+            avg_per_role > u64::from(super::QUERY_PLANNER_ANALYSIS_LIMIT) + 1,
+            "expected exact items_role stat1 after upgrade, got: {items_role_stat}"
         );
         let new_idx_stats: i64 = upgraded
             .connection()
