@@ -1,11 +1,13 @@
-//! Storage format 5, shaped around the five public domain objects.
+//! Storage format 6, shaped around the five public domain objects plus text search.
 //!
-//! Format 5 keeps per-blob `zstd` compression and `WITHOUT ROWID` `item_records`
-//! from Format 4, promotes the term-oriented FTS5 access relation (`unicode61`
-//! with `detail = 'full'` and Rust pre-tokenization) into the single
-//! `item_search` relation, and removes the redundant trigram table.
+//! Format 6 builds on Format 5 (per-blob `zstd` compression, `WITHOUT ROWID`
+//! `item_records`, and term-oriented `item_search`) by adding the contentless
+//! FTS5 `tool_call_search(input_text)` candidate index over bounded
+//! `agent.tool_call` and `agent.tool_call.shell` inputs together with an
+//! `AFTER DELETE ON domain_items` trigger that keeps deletions atomic across
+//! every writer and cascade path.
 
-pub(crate) const STORAGE_FORMAT: u32 = 5;
+pub(crate) const STORAGE_FORMAT: u32 = 6;
 
 pub(crate) const CREATE_SCHEMA: &str = r"
 PRAGMA foreign_keys = ON;
@@ -214,7 +216,43 @@ CREATE VIRTUAL TABLE item_search USING fts5(
     detail = 'full',
     contentless_delete = 1
 );
+
+-- Term-oriented FTS5 candidate index over bounded, pre-tokenized
+-- `agent.tool_call` argument string leaves and `agent.tool_call.shell` command
+-- text (excludes `tool_name` and `tool.output`). rowid is items.id.
+CREATE VIRTUAL TABLE tool_call_search USING fts5(
+    input_text,
+    content = '',
+    tokenize = 'unicode61 tokenchars ''_''',
+    detail = 'full',
+    contentless_delete = 1
+);
+
+CREATE TRIGGER delete_tool_call_search_after_item_delete
+AFTER DELETE ON domain_items
+BEGIN
+    DELETE FROM tool_call_search WHERE rowid = OLD.id;
+END;
 ";
+
+/// DDL applied during the atomic in-place Format 5 -> 6 migration.
+///
+/// Kept verbatim with the `tool_call_search` declaration in [`CREATE_SCHEMA`]
+/// (verified by unit test) so migrated and freshly created Format 6 databases
+/// carry identical virtual table and trigger definitions.
+pub(crate) const CREATE_TOOL_CALL_SEARCH: &str = r"CREATE VIRTUAL TABLE tool_call_search USING fts5(
+    input_text,
+    content = '',
+    tokenize = 'unicode61 tokenchars ''_''',
+    detail = 'full',
+    contentless_delete = 1
+);
+
+CREATE TRIGGER delete_tool_call_search_after_item_delete
+AFTER DELETE ON domain_items
+BEGIN
+    DELETE FROM tool_call_search WHERE rowid = OLD.id;
+END;";
 
 pub(crate) const CREATE_SECONDARY_INDEXES: &str = r"
 CREATE INDEX IF NOT EXISTS session_sources_identity_record ON session_sources(identity_record_id);
@@ -287,7 +325,7 @@ DROP INDEX IF EXISTS item_records_record;
 
 /// Every secondary query index declared in [`CREATE_SECONDARY_INDEXES`].
 ///
-/// Used by write-open schema maintenance to verify existing Format 5 databases
+/// Used by write-open schema maintenance to verify existing Format 6 databases
 /// without acquiring a write lock on the steady-state fast path.
 pub(crate) const SECONDARY_INDEX_NAMES: &[&str] = &[
     "session_sources_identity_record",
@@ -311,7 +349,7 @@ pub(crate) const SECONDARY_INDEX_NAMES: &[&str] = &[
     "item_records_record",
 ];
 
-/// Reports whether an existing Format 5 secondary index carries an older
+/// Reports whether an existing secondary index carries an older
 /// definition that must be dropped and recreated in place.
 pub(crate) fn secondary_index_needs_upgrade(name: &str, existing_sql: &str) -> bool {
     match name {
@@ -335,14 +373,34 @@ mod tests {
     use rusqlite::Connection;
 
     use super::{
-        CREATE_SCHEMA, CREATE_SECONDARY_INDEXES, DROP_SECONDARY_INDEXES, SECONDARY_INDEX_NAMES,
-        STORAGE_FORMAT, secondary_index_needs_upgrade,
+        CREATE_SCHEMA, CREATE_SECONDARY_INDEXES, CREATE_TOOL_CALL_SEARCH, DROP_SECONDARY_INDEXES,
+        SECONDARY_INDEX_NAMES, STORAGE_FORMAT, secondary_index_needs_upgrade,
     };
     use crate::storage::public_schema::recreate_public_views;
 
+    const EXPECTED_SCHEMA_TABLES: &[&str] = &[
+        "indexing_policy",
+        "trace_sources",
+        "trace_records",
+        "domain_sessions",
+        "session_sources",
+        "session_parents",
+        "domain_loops",
+        "content_blobs",
+        "domain_items",
+        "item_records",
+        "item_session_links",
+        "item_search",
+        "tool_call_search",
+    ];
+
     #[test]
-    fn creates_the_format_5_schema() {
-        assert_eq!(STORAGE_FORMAT, 5);
+    fn creates_the_format_6_schema() {
+        assert_eq!(STORAGE_FORMAT, 6);
+        assert!(
+            CREATE_SCHEMA.contains(CREATE_TOOL_CALL_SEARCH),
+            "CREATE_TOOL_CALL_SEARCH must match CREATE_SCHEMA verbatim"
+        );
         let connection = Connection::open_in_memory().expect("open database");
         connection
             .execute_batch(CREATE_SCHEMA)
@@ -359,22 +417,17 @@ mod tests {
             .collect::<Result<HashSet<_>, _>>()
             .expect("collect schema");
 
-        for expected in [
-            "indexing_policy",
-            "trace_sources",
-            "trace_records",
-            "domain_sessions",
-            "session_sources",
-            "session_parents",
-            "domain_loops",
-            "content_blobs",
-            "domain_items",
-            "item_records",
-            "item_session_links",
-            "item_search",
-        ] {
+        for &expected in EXPECTED_SCHEMA_TABLES {
             assert!(tables.contains(expected), "missing {expected}");
         }
+        assert!(
+            connection
+                .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'delete_tool_call_search_after_item_delete'")
+                .expect("prepare trigger check")
+                .exists([])
+                .expect("check trigger"),
+            "missing tool_call_search delete trigger"
+        );
         for removed in [
             "item_search_terms",
             "turns",
@@ -1050,5 +1103,92 @@ mod tests {
                 .any(|step| step.contains("SEARCH") && step.contains("items_call_item_id")),
             "unexpected items_call_item_id seek without unary + (update docs if SQLite changed): {without_plus_plan:?}"
         );
+    }
+
+    fn tool_call_match_count(connection: &Connection, expr: &str) -> i64 {
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM tool_call_search WHERE tool_call_search MATCH ?1",
+                [expr],
+                |row| row.get(0),
+            )
+            .expect("count tool_call_search matches")
+    }
+
+    #[test]
+    fn tool_call_search_after_delete_trigger_handles_direct_cascade_and_rowid_reuse() {
+        let connection = Connection::open_in_memory().expect("open database");
+        connection
+            .execute_batch(CREATE_SCHEMA)
+            .expect("create schema");
+        connection
+            .execute_batch(
+                r#"
+                INSERT INTO trace_sources(id, adapter, path) VALUES (1, 'codex', '/tmp/s.jsonl');
+                INSERT INTO trace_records(id, source_id, seq, byte_offset, byte_length, raw_hash, parse_status)
+                VALUES (1, 1, 0, 0, 10, 'h', 'ok');
+                INSERT INTO domain_sessions(id, runtime, native_id) VALUES (10, 'codex', 'sess');
+                INSERT INTO domain_loops(id, session_id, source_id, ordinal, session_position, start_record_id)
+                VALUES (100, 10, 1, 0, 0, 1);
+                INSERT INTO domain_items(id, session_id, source_id, loop_id, loop_position, semantic) VALUES
+                    (1, 10, 1, 100, 0, '{"role":"human.request","value":{"has_images":false},"evidence_strength":"structural"}'),
+                    (2, 10, 1, 100, 1, '{"role":"agent.tool_call","value":{"tool_name":"read","arguments":{"path":"SKILL.md"}},"evidence_strength":"structural"}'),
+                    (3, 10, 1, 100, 2, '{"role":"agent.tool_call.shell","value":{"tool_name":"bash","shell_fragments":[]},"evidence_strength":"structural"}');
+                INSERT INTO tool_call_search(rowid, input_text) VALUES
+                    (2, 'skill md'),
+                    (3, '智能 能体 体使 使用');
+                "#,
+            )
+            .expect("seed items");
+
+        // Deleting a non-tool-call row (absent from tool_call_search) succeeds cleanly.
+        connection
+            .execute("DELETE FROM domain_items WHERE id = 1", [])
+            .expect("delete non-indexed item");
+        assert_eq!(tool_call_match_count(&connection, "\"skill\""), 1);
+
+        // CJK 3+ char phrase match + non-zero bm25() work under detail='full'.
+        let (cjk_rowid, score): (i64, f64) = connection
+            .query_row(
+                "SELECT rowid, bm25(tool_call_search) FROM tool_call_search
+                  WHERE tool_call_search MATCH '\"智能 能体 体使 使用\"'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("query CJK phrase and bm25");
+        assert_eq!(cjk_rowid, 3);
+        assert!(score != 0.0, "expected non-zero bm25 score, got {score}");
+
+        // Direct delete removes row 2 and permits clean rowid reuse without stale tokens.
+        connection
+            .execute("DELETE FROM domain_items WHERE id = 2", [])
+            .expect("delete indexed item");
+        assert_eq!(tool_call_match_count(&connection, "\"skill\""), 0);
+
+        connection
+            .execute_batch(
+                r#"
+                INSERT INTO domain_items(id, session_id, source_id, loop_id, loop_position, semantic)
+                VALUES (2, 10, 1, 100, 1, '{"role":"agent.tool_call","value":{"tool_name":"read","arguments":{"path":"README.md"}},"evidence_strength":"structural"}');
+                INSERT INTO tool_call_search(rowid, input_text) VALUES (2, 'readme md');
+                "#,
+            )
+            .expect("reuse deleted rowid");
+        assert_eq!(tool_call_match_count(&connection, "\"skill\""), 0);
+        assert_eq!(tool_call_match_count(&connection, "\"readme\""), 1);
+
+        // ON DELETE CASCADE from domain_loops fires AFTER DELETE ON domain_items.
+        connection
+            .execute("DELETE FROM domain_loops WHERE id = 100", [])
+            .expect("cascade delete loop");
+        assert_eq!(tool_call_match_count(&connection, "\"readme\""), 0);
+        assert_eq!(tool_call_match_count(&connection, "\"智能 能体\""), 0);
+
+        connection
+            .execute(
+                "INSERT INTO tool_call_search(tool_call_search) VALUES('integrity-check')",
+                [],
+            )
+            .expect("tool_call_search integrity-check");
     }
 }

@@ -311,7 +311,7 @@ fn validate_semantic_role_membership(name: &str, value: &str, searchable_only: b
     }
     if searchable_only && is_fts_excluded_role(value) {
         bail!(
-            "semantic role {value:?} is not indexed in full-text search (FTS excludes agent.tool_call, agent.tool_call.shell, and tool.output); use the `search-tool-outputs` or `shell-calls` template, or query `items`/`blobs` directly"
+            "semantic role {value:?} is not indexed in full-text search (`item_search` excludes agent.tool_call, agent.tool_call.shell, and tool.output); use the `search-tool-calls`, `search-tool-outputs`, or `shell-calls` template, or query `items`/`blobs` directly"
         );
     }
     Ok(())

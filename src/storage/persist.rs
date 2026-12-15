@@ -14,7 +14,7 @@ use rusqlite::{OptionalExtension as _, Transaction, params};
 
 use super::blob::BlobCache;
 use super::db::to_sql_i64;
-use super::search::tokenize_for_term_index;
+use super::search::{extract_tool_call_search_text, tokenize_for_term_index};
 use super::semantic_encode::{
     BlobRef, evidence_strength, item_text_sources, normalized_role, session_link_member,
     stored_semantic_value,
@@ -810,6 +810,12 @@ impl<'a, 'connection> ItemWriter<'a, 'connection> {
         {
             self.write_search_indexes(item_id, text)?;
         }
+        if matches!(
+            role,
+            SemanticRole::AgentToolCall | SemanticRole::AgentToolCallShell
+        ) {
+            self.write_tool_call_search_index(item_id)?;
+        }
         self.item_total += 1;
         Ok(true)
     }
@@ -823,6 +829,21 @@ impl<'a, 'connection> ItemWriter<'a, 'connection> {
                 .context("failed to prepare Item search insert")?
                 .execute(params![item_id, terms])
                 .context("failed to store Item search text")?;
+        }
+        self.telemetry
+            .record_persist(PersistTable::ItemSearch, started.elapsed());
+        Ok(())
+    }
+
+    fn write_tool_call_search_index(&mut self, item_id: i64) -> Result<()> {
+        let started = Instant::now();
+        let semantic_json = std::str::from_utf8(&self.json_buffer)?;
+        if let Some(terms) = extract_tool_call_search_text(semantic_json) {
+            self.transaction
+                .prepare_cached("INSERT INTO tool_call_search(rowid, input_text) VALUES (?1, ?2)")
+                .context("failed to prepare tool call search insert")?
+                .execute(params![item_id, terms])
+                .context("failed to store tool call search text")?;
         }
         self.telemetry
             .record_persist(PersistTable::ItemSearch, started.elapsed());

@@ -5,10 +5,10 @@ description: Explore public relations with selective, bounded, read-only SQL.
 
 # Query Indexed Facts
 
-Trace Index publishes five domain objects, two text-access relations, and caller-owned Session metadata:
+Trace Index publishes five domain objects, three text-access relations, and caller-owned Session metadata:
 
 ```text
-sources  records  sessions  loops  items  blobs  item_search  session_metadata
+sources  records  sessions  loops  items  blobs  item_search  tool_call_search  session_metadata
 ```
 
 Start by discovering the current binary's templates and SQL contract:
@@ -42,12 +42,13 @@ You can also add reusable custom `.sql` templates under `<config_dir>/templates/
 
 Key built-in template defaults:
 - `recent-sessions` sorts by latest item activity (`last_occurred_at`, falling back to `created_at`), and `since` / `until` filter item activity (`items.occurred_at`) so long-lived sessions and runtimes without `created_at` remain discoverable.
-- `search-tool-outputs` searches or inspects `tool.output` items (which are intentionally excluded from `item_search` FTS) paired with their calling tool metadata (`call_item_id`, `tool_name`, `command_or_args`, `exit_code`, `failed`, `runtime_truncated`) and match-centered previews.
+- `search-tool-calls` (Format 6+) searches or lists `agent.tool_call` and `agent.tool_call.shell` calls paired with `tool.output` status in recency order; when `query` is supplied, it uses `tool_call_search(search_query(...))` candidate lookup over bounded input prefixes (first 1,024 bytes per argument leaf/command, up to 4,096 pre-tokenized bytes per call) plus case-insensitive exact substring verification and match-centered `input_preview` (`query` does not search `tool_name` and is not exhaustive on long payloads — use `tool_name` to filter by tool name, or narrow by `tool_name`/`runtime`/`session`/time and scan `items.semantic` for exhaustive checks).
+- `search-tool-outputs` searches or inspects `tool.output` items (which are intentionally excluded from `item_search` and `tool_call_search` FTS) paired with their calling tool metadata (`call_item_id`, `tool_name`, `command_or_args`, `exit_code`, `failed`, `runtime_truncated`) and match-centered previews.
 - `session-loops` maps a session's loops in canonical order with UTC start timestamp, item/tool/failure counts, outcome, model, and bounded `human.request` / `agent.final_answer` previews before expanding full transcripts (omits session-level items without a `loop_id`).
 - `session-transcript` defaults to the conversation spine (excluding `runtime.*`, `agent.reasoning`, tools, and provenance columns unless enabled via `include_runtime`, `include_reasoning`, `include_tools`, `include_provenance`, or explicit `roles`) and supports `since` / `until` time-window filtering.
 - `read-items` reads bounded or offset-paged verbatim text (`offset`, `max_chars`) and full metadata (`full_bytes`, `published_bytes`, `text_chars`, `returned_chars`) for specific verified `item_ids` without dumping surrounding transcript ranges.
 - `tool-usage` aggregates `agent.tool_call` and `agent.tool_call.shell` invocations by `(runtime, call_role, tool_name)` with call counts, session counts, optional `calls_with_output`, `outcomes_reported`, and `failed_calls` (`include_failures`, default `true`), and latest UTC activity.
-- `search-items`, `search-tool-outputs`, `session-transcript`, `item-context`, and `read-items` accept `-p include_provenance=true` when physical `record_ids` (and session/directory metadata on `session-transcript`, `item-context`, and `read-items`) are needed. When `-p session` is passed to `search-items` or `search-tool-outputs`, repeated `runtime`/`native_id` columns are omitted because the target session is already fixed.
+- `search-items`, `search-tool-calls`, `search-tool-outputs`, `session-transcript`, `item-context`, and `read-items` accept `-p include_provenance=true` when physical `record_ids` (and session/directory metadata on `session-transcript`, `item-context`, and `read-items`) are needed. When `-p session` is passed to `search-items`, `search-tool-calls`, or `search-tool-outputs`, repeated `runtime`/`native_id` columns are omitted because the target session is already fixed.
 
 ## Run custom parameterized SQL
 
@@ -256,7 +257,9 @@ Keep the instant in machine-facing output and convert only when a person reads t
 
 There is no derived tool-call View. Calls and outputs remain separate Items so the timeline stays truthful. A Tool Output points back to its call through `semantic.value.call_item_id` when the Runtime supplied enough evidence to resolve it.
 
-Tool names and shell classification differ across Runtimes, and a Runtime's tools can span both `agent.tool_call` and `agent.tool_call.shell`. Before filtering by a specific `tool_name`, inspect the actual `(runtime, call_role, tool_name)` distribution across both roles—for example with `trace-index query template run tool-usage --format tsv`.
+Tool names and shell classification differ across Runtimes, and a Runtime's tools can span both `agent.tool_call` and `agent.tool_call.shell`. Before writing custom tool-call SQL, inspect the actual `(runtime, call_role, tool_name)` distribution and outcome coverage with `trace-index query template run tool-usage --format tsv`, or sample calls paired with `tool.output` status with `trace-index query template run search-tool-calls --format tsv` (filtering by `-p query=...`, `-p tool_name=...`, `-p failed_only=true`, `-p runtime=...`, or `-p session=...`).
+
+For custom SQL over `tool_call_search(search_query('...'))` candidates, see `trace-index docs get how-to/search-literals --section 'Search tool call inputs'`; for pattern extraction over narrowed rows, see [Match and extract patterns with regular expressions](#match-and-extract-patterns-with-regular-expressions) below. Because `tool_call_search` indexes only bounded input prefixes (up to 1,024 bytes per string argument leaf or command and 4,096 pre-tokenized bytes per call), counts derived from `tool_call_search` are **lower bounds** rather than exhaustive corpus totals — for an exhaustive search or exact count, narrow by `tool_name`, `runtime`, `session`, or time and scan `items.semantic` with `instr()` or `REGEXP`.
 
 Join tool calls directly to `tool.output` Items so SQLite probes the `call_item_id` expression index:
 
@@ -357,7 +360,7 @@ LIMIT 20;
 
 ## Match and extract patterns with regular expressions
 
-Read-only SQL connections register linear-time regular expression helpers (`REGEXP`, `regexp_extract`, and `regexp_extract_all`) backed by Rust's `regex` engine (no catastrophic backtracking). Narrow candidates first using indexed filters such as `runtime`, `session_id`, `semantic.role`, `occurred_at`, or `item_search`, then apply regex matching or extraction to the scoped text:
+Read-only SQL connections register linear-time regular expression helpers (`REGEXP`, `regexp_extract`, and `regexp_extract_all`) backed by Rust's `regex` engine (no catastrophic backtracking). Narrow candidates first using indexed filters such as `runtime`, `session_id`, `semantic.role`, `occurred_at`, `item_search`, or `tool_call_search`, then apply regex matching or extraction to the scoped text:
 
 - `text REGEXP pattern` returns `1` on match, `0` otherwise, or `NULL` when either operand is `NULL`.
 - `regexp_extract(text, pattern[, group])` returns the first match (group `0` by default, or the specified capture group) as text, or `NULL` when unmatched (including when an optional capture group did not participate) or given `NULL`.

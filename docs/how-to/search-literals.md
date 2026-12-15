@@ -16,9 +16,10 @@ trace-index query template run search-items -p query='needle phrase' -p contains
 
 When writing custom SQL, choose the search plan from the query shape and the scope already known:
 
-- For words, underscore-delimited segments, split code identifiers (`camelCase` / `snake_case`), multi-word queries, 2+ character CJK terms, trailing `prefix*` lookups (≥4 ASCII characters), or `bm25(item_search)` ranking, retrieve candidates from `item_search(search_query('...'))`. On Format 5+, queries reading `item_search` must call `search_query(...)`.
+- For words, underscore-delimited segments, split code identifiers (`camelCase` / `snake_case`), multi-word queries, 2+ character CJK terms, trailing `prefix*` lookups (≥4 ASCII characters), or `bm25(item_search)` ranking over conversation text, retrieve candidates from `item_search(search_query('...'))`. On Format 5+, queries reading `item_search` must call `search_query(...)`.
+- For tool call inputs (`agent.tool_call` arguments and `agent.tool_call.shell` commands) on Format 6+, use the built-in `search-tool-calls` template (`-p query=...`, `-p tool_name=...`, `-p failed_only=true`, `-p session=...`), or retrieve candidates from `tool_call_search(search_query('...'))` and exact-check the call's published input text (`shell_fragments` or `arguments`). `tool_call_search` excludes `tool_name` (filter `tool_name` with the B-tree index on `items`) and `tool.output`.
 - For a selective Session, project, role, or time range — or single-character or punctuation-only literals — narrow Items first and then join only their referenced Blobs.
-- Tool output is not in `item_search`; use the built-in `search-tool-outputs` template (`-p query=...`, `-p failed_only=true`, `-p tool_name=...`, `-p session=...`), or select `tool.output` Items, join their text Blob, and scan that smaller set.
+- Tool output is not in `item_search` or `tool_call_search`; use the built-in `search-tool-outputs` template (`-p query=...`, `-p failed_only=true`, `-p tool_name=...`, `-p session=...`), or select `tool.output` Items, join their text Blob, and scan that smaller set.
 - Queries that do not read text should never join `blobs`.
 
 ## Recover a topic from an imprecise memory
@@ -206,14 +207,61 @@ LIMIT 20;
 
 The final `instr()` is required. Candidate retrieval is case-folded and deliberately broader than exact literal matching.
 
-## Read-only legacy Format 2, 3, and 4 databases
+## Read-only legacy Format 2, 3, 4, and 5 databases
 
-Older Format 2, Format 3, and Format 4 databases remain queryable read-only in place:
+Older Format 2, Format 3, Format 4, and Format 5 databases remain queryable read-only in place:
 
+- On Format 5 databases, `item_search(search_query('...'))` is available while `tool_call_search` is absent. Running `index sync` upgrades a Format 5 database in place to Format 6 without re-scanning Sources.
 - On Format 4 databases, built-in `search-sessions` and `search-items` templates automatically route to legacy `item_search_terms(search_query('...'))`. In custom SQL against Format 4, pair `item_search_terms` with `search_query('...')` or legacy trigram `item_search` with `trigram_query('...')`.
 - On Format 2 and Format 3 databases, `item_search` uses legacy trigram indexing (`item_search(trigram_query('...'))`).
 
-Rebuild to a Format 5 database to use the unified `item_search(search_query('...'))` index and continue synchronizing new traces.
+Upgrade Format 5 in place (or rebuild older Format 2–4 databases) to Format 6 to use both `item_search(search_query('...'))` and `tool_call_search(search_query('...'))` and continue synchronizing new traces.
+
+## Search tool call inputs
+
+On Storage Format 6+, `tool_call_search(search_query('...'))` indexes bounded prefixes of input text from `agent.tool_call` (JSON string leaves of `arguments`) and `agent.tool_call.shell` (root shell command text), using the same `detail='full'` pre-tokenized term index and `bm25(tool_call_search)` ranking as `item_search`. It intentionally excludes `tool_name` and `tool.output`.
+
+Indexing is prefix-bounded per call: each string leaf or shell command contributes at most its first 1,024 UTF-8 bytes (cut on a token boundary), shorter leaves (`<= 1,024` bytes) are emitted before truncated longer leaves, and total pre-tokenized output per call is capped at 4,096 bytes (CJK text can reach this limit sooner due to bigram expansion). Consequently, a miss in `tool_call_search` does not prove absence in long payloads, and counts over `tool_call_search` candidates are lower bounds rather than exhaustive corpus totals. For an exhaustive search or exact count, narrow by `tool_name`, `runtime`, `session`, or time and scan `items.semantic` with `instr()` or `REGEXP`.
+
+For common tool-call searches, start with the built-in `search-tool-calls` template (pass `-p tool_name=...` when filtering by tool name, since `query` searches only tool arguments and commands):
+
+```bash
+trace-index query template run search-tool-calls -p query='target-token' --format tsv
+trace-index query template run search-tool-calls -p tool_name='example_tool' -p failed_only=true --format tsv
+```
+
+In custom SQL, retrieve candidates from `tool_call_search(search_query('...'))`, join `rowid` to `items.item_id`, and exact-verify the published input text (`shell_fragments` or `arguments`):
+
+```sql
+WITH candidates AS MATERIALIZED (
+  SELECT rowid AS item_id,
+         bm25(tool_call_search) AS score
+  FROM tool_call_search(search_query('target-token'))
+), calls AS (
+  SELECT c.item_id,
+         c.session_id,
+         cand.score,
+         json_extract(c.semantic, '$.value.tool_name') AS tool_name,
+         CAST(
+           COALESCE(
+             NULLIF(json_extract(c.semantic, '$.value.shell_fragments[0].text.value'), ''),
+             json_extract(c.semantic, '$.value.arguments')
+           ) AS TEXT
+         ) AS input_text
+  FROM candidates AS cand
+  JOIN items AS c ON c.item_id = cand.item_id
+  WHERE json_extract(c.semantic, '$.role')
+        IN ('agent.tool_call', 'agent.tool_call.shell')
+)
+SELECT item_id,
+       session_id,
+       tool_name,
+       search_snippet(input_text, NULL, 200, 'target-token') AS input_preview
+FROM calls
+WHERE instr(lower(COALESCE(input_text, '')), 'target-token') > 0
+ORDER BY score, item_id
+LIMIT 20;
+```
 
 ## Search tool output directly
 

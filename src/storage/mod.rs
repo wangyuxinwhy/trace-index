@@ -8,7 +8,7 @@ pub(crate) mod public_schema;
 pub(crate) mod regex;
 mod runtime_constraints;
 pub(crate) mod schema;
-mod schema_v5;
+mod schema_v6;
 pub(crate) mod search;
 mod semantic_encode;
 pub(crate) mod snippet;

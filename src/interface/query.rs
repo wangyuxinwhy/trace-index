@@ -172,7 +172,11 @@ pub fn query_sql_with_params(
             let format = store
                 .storage_format()
                 .unwrap_or(crate::storage::schema::STORAGE_FORMAT);
-            let hint = if format >= 5 {
+            let mentions_tool_call_search =
+                collect_sql_identifiers(sql).contains("tool_call_search");
+            let hint = if format >= 6 && mentions_tool_call_search {
+                "use tool_call_search(search_query('...')) (or WHERE tool_call_search MATCH search_query('...')) for word, identifier, prefix ('foo*'), or 2+ char CJK searches over tool call inputs (supports bm25()); see 'trace-index docs get how-to/search-literals'".to_owned()
+            } else if format >= 5 {
                 "use item_search(search_query('...')) for word, identifier, prefix ('foo*'), or 2+ char CJK searches (supports bm25()); see 'trace-index docs get how-to/search-literals'".to_owned()
             } else if format == 4 {
                 "use item_search_terms(search_query('...')) for word, identifier, or 2+ char CJK searches (supports bm25()), or item_search(trigram_query('...')) for 3+ char literal substrings; see 'trace-index docs get how-to/search-literals'".to_owned()
@@ -188,7 +192,16 @@ pub fn query_sql_with_params(
             let format = store
                 .storage_format()
                 .unwrap_or(crate::storage::schema::STORAGE_FORMAT);
-            let hint = if format >= 5 && error_mentions_item_search_terms(&error) {
+            let hint = if format < 6 && error_mentions_tool_call_search(&error) {
+                if format == 5 {
+                    "tool_call_search requires Storage Format 6 (this database is Format 5); run `trace-index index sync` once to migrate in place without re-scanning sources, or narrow structurally via items".to_owned()
+                } else {
+                    format!(
+                        "tool_call_search requires Storage Format 6 (this database is Format {format}); narrow structurally via items or build a Format {} index",
+                        crate::storage::schema::STORAGE_FORMAT
+                    )
+                }
+            } else if format >= 5 && error_mentions_item_search_terms(&error) {
                 "Storage Format 5 promoted item_search_terms into item_search; use item_search(search_query('...'))".to_owned()
             } else if format < 4 && error_mentions_item_search_terms(&error) {
                 format!(
@@ -667,6 +680,7 @@ fn translate_plan_target<'a>(
         "trace_records" | "records" => Some(PlanTarget::PublicRelation("records")),
         "content_blobs" | "blobs" => Some(PlanTarget::PublicRelation("blobs")),
         "item_search" => Some(PlanTarget::PublicRelation("item_search")),
+        "tool_call_search" => Some(PlanTarget::PublicRelation("tool_call_search")),
         "session_metadata" => Some(PlanTarget::PublicRelation("session_metadata")),
         // View aliases declared in `src/storage/public_schema.rs`.
         "i" if sql_identifiers.contains("items") => Some(PlanTarget::PublicRelation("items")),
@@ -818,6 +832,12 @@ fn error_mentions_item_search_terms(error: &anyhow::Error) -> bool {
         .any(|cause| cause.to_string().contains("item_search_terms"))
 }
 
+fn error_mentions_tool_call_search(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.to_string().contains("tool_call_search"))
+}
+
 fn format_missing_schema_hint(sql: &str, error: &anyhow::Error) -> String {
     let is_missing_column = error
         .chain()
@@ -905,6 +925,7 @@ fn collect_sql_identifiers(sql: &str) -> BTreeSet<String> {
 struct FtsAccessAudit {
     read_item_search: AtomicBool,
     read_item_search_terms: AtomicBool,
+    read_tool_call_search: AtomicBool,
     called_search_query: AtomicBool,
     called_trigram_query: AtomicBool,
 }
@@ -917,6 +938,8 @@ impl FtsAccessAudit {
                     self.read_item_search.store(true, Ordering::Relaxed);
                 } else if table_name == "item_search_terms" {
                     self.read_item_search_terms.store(true, Ordering::Relaxed);
+                } else if table_name == "tool_call_search" {
+                    self.read_tool_call_search.store(true, Ordering::Relaxed);
                 }
             }
             AuthAction::Function { function_name } => {
@@ -933,12 +956,18 @@ impl FtsAccessAudit {
     fn validate_for_format(&self, storage_format: u32) -> Result<()> {
         let read_search = self.read_item_search.load(Ordering::Relaxed);
         let read_terms = self.read_item_search_terms.load(Ordering::Relaxed);
+        let read_tool_call_search = self.read_tool_call_search.load(Ordering::Relaxed);
         let used_search_query = self.called_search_query.load(Ordering::Relaxed);
         let used_trigram_query = self.called_trigram_query.load(Ordering::Relaxed);
 
         if storage_format >= 5 && read_search && !used_search_query {
             bail!(
                 "item_search in Storage Format {storage_format} is pre-tokenized and must be queried through item_search(search_query('...')); raw MATCH expressions can silently return 0 rows (see 'trace-index docs get how-to/search-literals')"
+            );
+        }
+        if storage_format >= 6 && read_tool_call_search && !used_search_query {
+            bail!(
+                "tool_call_search in Storage Format {storage_format} is pre-tokenized and must be queried through tool_call_search(search_query('...')) (or WHERE tool_call_search MATCH search_query('...')); raw MATCH expressions can silently return 0 rows (see 'trace-index docs get how-to/search-literals')"
             );
         }
         if storage_format == 4 && read_search && !read_terms && used_search_query {
@@ -2008,7 +2037,9 @@ mod tests {
         store4
             .connection()
             .execute_batch(
-                "DROP TABLE item_search;
+                "DROP TRIGGER delete_tool_call_search_after_item_delete;
+                 DROP TABLE tool_call_search;
+                 DROP TABLE item_search;
                  CREATE VIRTUAL TABLE item_search USING fts5(
                      text, content = '', tokenize = 'trigram', detail = 'none', contentless_delete = 1
                  );
@@ -2063,7 +2094,9 @@ mod tests {
         store3
             .connection()
             .execute_batch(
-                "DROP TABLE item_search;
+                "DROP TRIGGER delete_tool_call_search_after_item_delete;
+                 DROP TABLE tool_call_search;
+                 DROP TABLE item_search;
                  CREATE VIRTUAL TABLE item_search USING fts5(
                      text, content = '', tokenize = 'trigram', detail = 'none', contentless_delete = 1
                  );
@@ -2141,5 +2174,120 @@ mod tests {
         );
         assert!(table_msg.contains("sessions"), "{table_msg}");
         assert!(table_msg.contains("items"), "{table_msg}");
+    }
+
+    #[test]
+    fn enforces_fts_access_audit_and_hints_on_tool_call_search() {
+        let directory = tempdir().expect("temp directory");
+        let database = directory.path().join("index.sqlite");
+        let store = Store::open(&database).expect("open store");
+        insert_search_fixture(&store);
+        store
+            .connection()
+            .execute_batch(
+                r#"
+                INSERT INTO domain_items(id, session_id, source_id, loop_id, loop_position, semantic)
+                VALUES (
+                    2, 1, 1, 1, 1,
+                    '{"role":"agent.tool_call","value":{"tool_name":"read_file","arguments":{"path":"docs/SKILL.md","note":"智能体使用指南"}},"evidence_strength":"structural"}'
+                );
+                INSERT INTO item_records(item_id, record_id) VALUES (2, 1);
+                INSERT INTO tool_call_search(rowid, input_text)
+                VALUES (2, 'docs skill md 智能 能体 体使 使用 用指 指南');
+                "#,
+            )
+            .expect("insert tool call search fixture");
+
+        // Public schema exposes tool_call_search(input_text).
+        let schema = public_schema(&store, &["tool_call_search"], true).expect("schema");
+        assert_eq!(schema.objects.len(), 1);
+        assert_eq!(schema.objects[0].name, "tool_call_search");
+        assert_eq!(schema.objects[0].columns.len(), 1);
+        assert_eq!(schema.objects[0].columns[0].name, "input_text");
+        assert!(schema.objects[0].columns[0].nullable);
+
+        // search_query() + CJK 3+ char phrase + non-zero bm25() all work.
+        let report = query_sql(
+            &store,
+            "SELECT rowid, input_text, bm25(tool_call_search) AS score
+               FROM tool_call_search(search_query('SKILL.md 智能体使用'))
+              ORDER BY score",
+            TEST_BUDGET,
+        )
+        .expect("query tool_call_search with search_query");
+        assert_eq!(report.returned, 1);
+        assert_eq!(report.rows[0]["rowid"], 2);
+        assert!(report.rows[0]["input_text"].is_null());
+        assert!(
+            report.rows[0]["score"]
+                .as_f64()
+                .is_some_and(|score| score != 0.0),
+            "expected non-zero bm25 score: {:?}",
+            report.rows[0]["score"]
+        );
+
+        // MATCH form with search_query() also succeeds.
+        let match_report = query_sql(
+            &store,
+            "SELECT rowid FROM tool_call_search WHERE tool_call_search MATCH search_query('SKILL.md')",
+            TEST_BUDGET,
+        )
+        .expect("MATCH with search_query");
+        assert_eq!(match_report.returned, 1);
+
+        // Raw MATCH without search_query() is rejected by FtsAccessAudit.
+        let raw_match = query_sql(
+            &store,
+            "SELECT rowid FROM tool_call_search WHERE tool_call_search MATCH 'skill'",
+            TEST_BUDGET,
+        )
+        .expect_err("reject raw MATCH on tool_call_search");
+        let raw_msg = format!("{raw_match:#}");
+        assert!(
+            raw_msg.contains("tool_call_search(search_query('...'))"),
+            "{raw_msg}"
+        );
+
+        // FTS5 query error on tool_call_search points accurately to tool_call_search (not item_search).
+        let fts_err = query_sql(
+            &store,
+            "SELECT rowid FROM tool_call_search WHERE tool_call_search MATCH search_query('skill') AND tool_call_search MATCH 'skill AND'",
+            TEST_BUDGET,
+        )
+        .expect_err("fts5 syntax error on tool_call_search");
+        let fts_msg = format!("{fts_err:#}");
+        assert!(
+            fts_msg.contains("tool_call_search(search_query('...'))"),
+            "{fts_msg}"
+        );
+        assert!(!fts_msg.contains("item_search("), "{fts_msg}");
+
+        // Format 5 read-only database opens cleanly and gives an in-place migration hint if queried.
+        let format5_db = directory.path().join("format5.sqlite");
+        let store5 = Store::open(&format5_db).expect("open format5");
+        insert_search_fixture(&store5);
+        store5
+            .connection()
+            .execute_batch(
+                "DROP TRIGGER delete_tool_call_search_after_item_delete;
+                 DROP TABLE tool_call_search;
+                 PRAGMA user_version = 5;",
+            )
+            .expect("downgrade to format 5");
+        drop(store5);
+
+        let reader5 = Store::open_read_only(&format5_db).expect("open format 5 read-only");
+        let missing_v5 = query_sql(
+            &reader5,
+            "SELECT rowid FROM tool_call_search(search_query('skill'))",
+            TEST_BUDGET,
+        )
+        .expect_err("tool_call_search absent on format 5");
+        let missing_v5_msg = format!("{missing_v5:#}");
+        assert!(missing_v5_msg.contains("Format 5"), "{missing_v5_msg}");
+        assert!(
+            missing_v5_msg.contains("migrate in place"),
+            "{missing_v5_msg}"
+        );
     }
 }

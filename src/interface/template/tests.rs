@@ -1492,6 +1492,372 @@ fn tool_usage_aggregates_multi_runtime_calls_failures_filters_and_uses_indexes()
     assert_eq!(legacy_res.query.rows[0]["failed_calls"], 1);
 }
 
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "verifies search-tool-calls header metadata, conditional SQL rendering branches, and Format 5 rejection"
+)]
+fn search_tool_calls_parses_renders_and_enforces_min_format_6() {
+    let dir = tempdir().expect("tempdir");
+    let registry = TemplateRegistry::load(&dir.path().join("config.toml")).expect("registry");
+    let stc = registry
+        .get("search-tool-calls")
+        .expect("search-tool-calls");
+
+    assert_eq!(stc.parsed.header.name, "search-tool-calls");
+    assert_eq!(stc.parsed.header.min_format, 6);
+    assert_eq!(stc.parsed.header.default_limit, 20);
+    let param_names: BTreeSet<&str> = stc
+        .parsed
+        .header
+        .params
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let expected_params: BTreeSet<&str> = [
+        "query",
+        "tool_name",
+        "runtime",
+        "session",
+        "exclude_session",
+        "since",
+        "until",
+        "failed_only",
+        "include_provenance",
+        "max_chars",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(param_names, expected_params);
+
+    // 1. Bare rendering (no optional flags) lists calls without FTS and includes runtime/native_id.
+    let mut bare_flags = BTreeMap::new();
+    bare_flags.insert("max_chars".to_owned(), true);
+    let bare_sql = render_nodes(&stc.parsed.nodes, &bare_flags, &BTreeMap::new());
+    assert!(bare_sql.contains("FROM items AS c"), "{bare_sql}");
+    assert!(!bare_sql.contains("tool_call_search"), "{bare_sql}");
+    assert!(bare_sql.contains("s.runtime"), "{bare_sql}");
+    assert!(bare_sql.contains("s.native_id"), "{bare_sql}");
+    assert!(
+        bare_sql.contains("substr(c.input_text, 1, :max_chars) AS input_preview"),
+        "{bare_sql}"
+    );
+    assert!(
+        bare_sql.contains("json_extract(o.semantic, '$.value.call_item_id') = +c.item_id"),
+        "{bare_sql}"
+    );
+    assert!(!bare_sql.contains("record_ids"), "{bare_sql}");
+    assert!(
+        bare_sql.contains("ORDER BY c.occurred_at DESC, c.item_id DESC"),
+        "{bare_sql}"
+    );
+
+    // 2. Full query rendering uses tool_call_search(search_query(:query)), exact check,
+    // match-centered snippet, provenance, and single-session column elision.
+    let mut full_flags = BTreeMap::new();
+    for key in [
+        "query",
+        "tool_name",
+        "runtime",
+        "session",
+        "exclude_session",
+        "since",
+        "until",
+        "failed_only",
+        "include_provenance",
+        "max_chars",
+    ] {
+        full_flags.insert(key.to_owned(), true);
+    }
+    let full_sql = render_nodes(&stc.parsed.nodes, &full_flags, &BTreeMap::new());
+    assert!(
+        full_sql.contains("FROM tool_call_search(search_query(:query)) AS fts"),
+        "{full_sql}"
+    );
+    assert!(
+        full_sql.contains("instr(lower(COALESCE(c.input_text, '')), lower(:query)) > 0"),
+        "{full_sql}"
+    );
+    assert!(
+        full_sql
+            .contains("search_snippet(c.input_text, NULL, :max_chars, :query) AS input_preview"),
+        "{full_sql}"
+    );
+    assert!(!full_sql.contains("s.runtime"), "{full_sql}");
+    assert!(!full_sql.contains("s.native_id"), "{full_sql}");
+    assert!(full_sql.contains("record_ids"), "{full_sql}");
+    assert!(
+        full_sql.contains("json_extract(o.semantic, '$.value.failed') = 1"),
+        "{full_sql}"
+    );
+
+    // 3. Format 5 read-only database is rejected cleanly by min_format = 6.
+    let v5_path = dir.path().join("legacy-v5.sqlite");
+    let v5_store = Store::open(&v5_path).expect("open store");
+    seed_rich_fixture(&v5_store);
+    if v5_store.storage_format().expect("format") >= 6 {
+        v5_store
+            .connection()
+            .execute_batch("DROP TABLE IF EXISTS tool_call_search; PRAGMA user_version = 5;")
+            .expect("downgrade to format 5");
+    }
+    drop(v5_store);
+    let v5_ro = Store::open_read_only(&v5_path).expect("open format 5 read-only");
+    assert_eq!(v5_ro.storage_format().expect("format"), 5);
+    let err = render_template(stc, &v5_ro, &[]).expect_err("reject format 5");
+    assert!(
+        err.to_string().contains("requires Storage Format 6"),
+        "{err}"
+    );
+    assert!(
+        err.to_string().contains("trace-index index sync"),
+        "Format 5 rejection should include in-place upgrade hint: {err}"
+    );
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "verifies search-tool-calls FTS candidate lookup, exact verification, filters, provenance, and EXPLAIN QUERY PLAN on Format 6"
+)]
+fn search_tool_calls_executes_cleanly_and_uses_indexes() {
+    let dir = tempdir().expect("tempdir");
+    let mut store = Store::open(&dir.path().join("index.sqlite")).expect("open store");
+    assert!(
+        store.storage_format().expect("format") >= 6,
+        "search-tool-calls execution test requires Storage Format 6 (`tool_call_search`)"
+    );
+    seed_rich_fixture(&store);
+
+    let long_args = format!(
+        r#"{{"path":"/workspace/notes.md","content":"{}needle_tail_token{}"}}"#,
+        "padding context ".repeat(30),
+        " trailing".repeat(10)
+    );
+    store
+        .connection()
+        .execute_batch(&format!(
+            r#"
+            INSERT INTO domain_loops(id, session_id, source_id, ordinal, session_position, start_record_id)
+            VALUES (3, 2, 2, 0, 0, 6);
+            INSERT INTO content_blobs(id, hash, text, full_bytes, estimated_tokens)
+            VALUES (5, X'05', 'ok', 2, 1);
+            INSERT INTO domain_items(id, session_id, source_id, loop_id, loop_position, occurred_at, semantic)
+            VALUES
+                (6, 1, 1, 2, 1, 1763500005000,
+                 json('{{"role":"agent.tool_call","value":{{"tool_name":"read_file","arguments":{{"path":"/workspace/src/target_module.rs","mode":"full"}}}},"evidence_strength":"structural"}}')),
+                (7, 1, 1, 2, 2, 1763500006000,
+                 json('{{"role":"tool.output","value":{{"call_item_id":6,"exit_code":0,"failed":false,"duration_ms":15,"text":{{"blob_id":5}}}},"evidence_strength":"structural"}}')),
+                (8, 2, 2, 3, 0, 1763600005000,
+                 json('{{"role":"agent.tool_call","value":{{"tool_name":"write_file","arguments":{long_args}}},"evidence_strength":"structural"}}')),
+                (9, 2, 2, 3, 1, 1763600006000,
+                 json('{{"role":"agent.tool_call","value":{{"tool_name":"search_files","arguments":{{"pattern":"unrelated_arg"}}}},"evidence_strength":"structural"}}'));
+            INSERT INTO item_records(item_id, record_id) VALUES (6, 5), (7, 5), (8, 6), (9, 6);
+            INSERT INTO tool_call_search(rowid, input_text) VALUES
+                (3, 'cargo test locked'),
+                (6, 'workspace src target_module target module rs full phantom_token'),
+                (8, 'workspace notes md padding context needle_tail_token needle tail token trailing'),
+                (9, 'unrelated_arg unrelated arg');
+            "#
+        ))
+        .expect("seed format 6 tool_call_search fixture");
+    store
+        .analyze_domain_query_planner()
+        .expect("analyze planner stats");
+
+    let registry = TemplateRegistry::load(&dir.path().join("config.toml")).expect("registry");
+    let stc = registry
+        .get("search-tool-calls")
+        .expect("search-tool-calls");
+
+    // 1. Bare list: returns all 4 tool calls in recency order with exact public columns.
+    let all =
+        execute_template(stc, &store, &[], None, TEST_BUDGET).expect("bare search-tool-calls");
+    assert_eq!(all.query.returned, 4);
+    assert_eq!(
+        all.query.columns,
+        vec![
+            "item_id",
+            "session_id",
+            "runtime",
+            "native_id",
+            "loop_id",
+            "occurred_at",
+            "occurred_utc",
+            "call_role",
+            "tool_name",
+            "input_preview",
+            "output_item_id",
+            "exit_code",
+            "failed",
+            "duration_ms",
+        ]
+    );
+    assert_eq!(all.query.rows[0]["item_id"], 9);
+    assert_eq!(all.query.rows[1]["item_id"], 8);
+    assert_eq!(all.query.rows[2]["item_id"], 6);
+    assert_eq!(all.query.rows[3]["item_id"], 3);
+    assert_eq!(all.query.rows[2]["output_item_id"], 7);
+    assert_eq!(all.query.rows[2]["duration_ms"], 15);
+    assert!(all.query.rows[1]["output_item_id"].is_null());
+
+    // 2. Query matches bounded input with match-centered preview and case-insensitive exact check.
+    let tail_hit = execute_template(
+        stc,
+        &store,
+        &[
+            "query=needle_tail_token".to_owned(),
+            "max_chars=60".to_owned(),
+        ],
+        None,
+        TEST_BUDGET,
+    )
+    .expect("query tail hit");
+    assert_eq!(tail_hit.query.returned, 1);
+    assert_eq!(tail_hit.query.rows[0]["item_id"], 8);
+    let preview = tail_hit.query.rows[0]["input_preview"]
+        .as_str()
+        .expect("input_preview");
+    assert!(preview.contains("needle_tail_token"), "{preview}");
+    assert!(preview.chars().count() <= 60, "{preview}");
+
+    let ci_hit = execute_template(
+        stc,
+        &store,
+        &["query=TARGET_MODULE".to_owned()],
+        None,
+        TEST_BUDGET,
+    )
+    .expect("case-insensitive query");
+    assert_eq!(ci_hit.query.returned, 1);
+    assert_eq!(ci_hit.query.rows[0]["item_id"], 6);
+
+    // 3. Exact substring verification drops FTS false-positive candidates.
+    let false_pos = execute_template(
+        stc,
+        &store,
+        &["query=phantom_token".to_owned()],
+        None,
+        TEST_BUDGET,
+    )
+    .expect("false positive filtered");
+    assert_eq!(false_pos.query.returned, 0);
+
+    // 4. `query` does NOT search `tool_name`; `tool_name` parameter filters by tool name.
+    let by_query_tool_name = execute_template(
+        stc,
+        &store,
+        &["query=search_files".to_owned()],
+        None,
+        TEST_BUDGET,
+    )
+    .expect("query does not match tool_name");
+    assert_eq!(by_query_tool_name.query.returned, 0);
+
+    let by_tool_name = execute_template(
+        stc,
+        &store,
+        &["tool_name=search_files".to_owned()],
+        None,
+        TEST_BUDGET,
+    )
+    .expect("tool_name filter");
+    assert_eq!(by_tool_name.query.returned, 1);
+    assert_eq!(by_tool_name.query.rows[0]["item_id"], 9);
+
+    // 5. failed_only, runtime, exclude_session, session (omits runtime/native_id), provenance, time bounds.
+    let failed = execute_template(
+        stc,
+        &store,
+        &["failed_only=true".to_owned()],
+        None,
+        TEST_BUDGET,
+    )
+    .expect("failed_only");
+    assert_eq!(failed.query.returned, 1);
+    assert_eq!(failed.query.rows[0]["item_id"], 3);
+    assert_eq!(failed.query.rows[0]["exit_code"], 101);
+    assert_eq!(failed.query.rows[0]["failed"], 1);
+
+    let by_runtime = execute_template(
+        stc,
+        &store,
+        &["runtime=claude".to_owned(), "exclude_session=1".to_owned()],
+        None,
+        TEST_BUDGET,
+    )
+    .expect("runtime + exclude_session");
+    assert_eq!(by_runtime.query.returned, 2);
+
+    let single_session = execute_template(
+        stc,
+        &store,
+        &[
+            "session=1".to_owned(),
+            "include_provenance=true".to_owned(),
+            "since=1763500003000".to_owned(),
+            "until=1763500006000".to_owned(),
+        ],
+        None,
+        TEST_BUDGET,
+    )
+    .expect("single session + provenance + time bounds");
+    assert_eq!(single_session.query.returned, 1);
+    assert_eq!(single_session.query.rows[0]["item_id"], 6);
+    assert!(!single_session.query.columns.iter().any(|c| c == "runtime"));
+    assert!(
+        !single_session
+            .query
+            .columns
+            .iter()
+            .any(|c| c == "native_id")
+    );
+    assert!(
+        single_session
+            .query
+            .columns
+            .iter()
+            .any(|c| c == "record_ids")
+    );
+
+    // 6. Query plans: verify indexed lookup and call_item_id probe (never full-scan domain_items).
+    for (params, expected_plan_needle, expect_no_sort) in [
+        (
+            vec!["query=cargo".to_owned()],
+            "SCAN fts VIRTUAL TABLE INDEX",
+            false,
+        ),
+        (
+            vec!["tool_name=read_file".to_owned()],
+            "items_tool_name",
+            true,
+        ),
+        (vec!["session=1".to_owned()], "items_session", true),
+        (vec![], "items_occurred", true),
+    ] {
+        let rendered = render_template(stc, &store, &params).expect("render search-tool-calls");
+        let plan = explain_plan(&store, &rendered.sql, &rendered.params);
+        assert!(
+            plan.contains(expected_plan_needle),
+            "search-tool-calls ({params:?}) should use {expected_plan_needle}; plan:\n{plan}"
+        );
+        assert!(
+            plan.contains("items_call_item_id"),
+            "search-tool-calls ({params:?}) should probe items_call_item_id; plan:\n{plan}"
+        );
+        if expect_no_sort {
+            assert!(
+                !plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+                "search-tool-calls ({params:?}) should stream reverse occurred_at without temp B-tree sort; plan:\n{plan}"
+            );
+        }
+        assert!(
+            !plan.contains("SCAN domain_items"),
+            "search-tool-calls ({params:?}) must not full-scan domain_items; plan:\n{plan}"
+        );
+    }
+}
+
 fn explain_plan(
     store: &Store,
     sql: &str,
