@@ -1536,10 +1536,20 @@ fn query_run_supports_regex_scalar_functions_and_json_each_composition() {
     assert!(!oob.status.success());
     let oob_stderr = String::from_utf8_lossy(&oob.stderr);
     assert!(oob_stderr.contains("out of range"), "stderr: {oob_stderr}");
+
+    // Offline `schema capabilities` advertises the compiled `sql-regex` capability.
+    let caps = compact_json(&run(&["schema", "capabilities"]));
+    let features = caps["data"]["capabilities"]["features"]
+        .as_array()
+        .expect("features array");
+    assert!(
+        features.iter().any(|feature| feature == "sql-regex"),
+        "expected sql-regex in capabilities: {features:?}"
+    );
 }
 
 #[test]
-fn query_run_timeout_diagnostic_includes_explain_query_plan_and_public_schema_terms() {
+fn query_run_timeout_diagnostic_includes_public_plan_diagnostics_and_schema_terms() {
     let directory = tempdir().expect("temporary directory");
     let (database, _, _) = index_fixture(directory.path(), "timeout diagnostic probe");
 
@@ -1564,8 +1574,13 @@ fn query_run_timeout_diagnostic_includes_explain_query_plan_and_public_schema_te
     assert!(stderr.contains("session_id"), "stderr: {stderr}");
     assert!(stderr.contains("semantic.role"), "stderr: {stderr}");
     assert!(stderr.contains("occurred_at"), "stderr: {stderr}");
-    assert!(stderr.contains("EXPLAIN QUERY PLAN:"), "stderr: {stderr}");
-    assert!(stderr.contains("SCAN"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("Query plan diagnostics:"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("spin"), "stderr: {stderr}");
     assert!(!stderr.contains("project"), "stderr: {stderr}");
     assert!(!stderr.contains("actor"), "stderr: {stderr}");
+    assert!(!stderr.contains("domain_items"), "stderr: {stderr}");
+    assert!(!stderr.contains("sqlite_autoindex_"), "stderr: {stderr}");
 }

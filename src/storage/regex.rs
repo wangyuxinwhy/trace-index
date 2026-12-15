@@ -14,14 +14,17 @@ use rusqlite::Connection;
 use rusqlite::functions::{Context, FunctionFlags};
 use rusqlite::types::{Value, ValueRef};
 
+/// Capability identifier published in `schema capabilities`.
+pub(crate) const CAPABILITY_ID: &str = "sql-regex";
+
 /// Maximum number of compiled regular expressions retained per connection.
-pub(crate) const REGEX_CACHE_CAPACITY: usize = 64;
+pub(crate) const REGEX_CACHE_CAPACITY: usize = 8;
 
 /// Maximum compiled NFA size in bytes per pattern (`RegexBuilder::size_limit`).
-pub(crate) const REGEX_SIZE_LIMIT: usize = 4 * 1024 * 1024;
+pub(crate) const REGEX_SIZE_LIMIT: usize = 1024 * 1024;
 
 /// Maximum lazy DFA cache size in bytes per pattern (`RegexBuilder::dfa_size_limit`).
-pub(crate) const REGEX_DFA_SIZE_LIMIT: usize = 4 * 1024 * 1024;
+pub(crate) const REGEX_DFA_SIZE_LIMIT: usize = 1024 * 1024;
 
 /// Maximum number of matches returned by one `regexp_extract_all()` call.
 pub(crate) const MAX_EXTRACT_ALL_MATCHES: usize = 10_000;
@@ -95,7 +98,12 @@ fn compile_regex(pattern: &str) -> rusqlite::Result<Regex> {
         .size_limit(REGEX_SIZE_LIMIT)
         .dfa_size_limit(REGEX_DFA_SIZE_LIMIT)
         .build()
-        .map_err(|error| invalid_input(format!("invalid regular expression: {error}")))
+        .map_err(|error| match error {
+            regex::Error::CompiledTooBig(_) => invalid_input(format!(
+                "invalid regular expression: {error}; simplify large repetitions or use ASCII character classes such as (?-u:\\w) or [A-Za-z0-9_] when Unicode classes are unnecessary"
+            )),
+            other => invalid_input(format!("invalid regular expression: {other}")),
+        })
 }
 
 fn invalid_input(message: impl Into<String>) -> rusqlite::Error {
@@ -506,18 +514,28 @@ mod tests {
             "{oob_all_err}"
         );
 
-        // Compiled NFA size limit rejects memory-bomb patterns cleanly.
+        // Compiled NFA size limit rejects memory-bomb patterns with an actionable hint.
         let huge_pattern_err = conn
-            .query_row("SELECT 'a' REGEXP 'a{100000}{100000}'", [], |row| {
+            .query_row("SELECT 'a' REGEXP '\\w{500}'", [], |row| {
                 row.get::<_, i64>(0)
             })
-            .expect_err("oversized compiled regex");
+            .expect_err("oversized compiled Unicode regex");
+        let huge_msg = huge_pattern_err.to_string();
         assert!(
-            huge_pattern_err
-                .to_string()
-                .contains("invalid regular expression"),
-            "{huge_pattern_err}"
+            huge_msg.contains("invalid regular expression"),
+            "{huge_msg}"
         );
+        assert!(huge_msg.contains("(?-u:\\w)"), "{huge_msg}");
+
+        // Realistic Unicode patterns (including \w and CJK \p{Han}) stay well within 1 MiB.
+        let unicode_match: i64 = conn
+            .query_row(
+                "SELECT 'trace_index 知识索引' REGEXP '^\\w+ \\p{Han}+$'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("normal Unicode regex within size limit");
+        assert_eq!(unicode_match, 1);
 
         // Match count cap prevents unbounded blowup on empty-match / pathological patterns.
         let huge_input = "a".repeat(MAX_EXTRACT_ALL_MATCHES + 5);

@@ -22,6 +22,7 @@ impl Capabilities {
             features: sorted_names([
                 crate::adapters::runtime::canonical::CAPABILITY_ID,
                 crate::indexing::converter::CAPABILITY_ID,
+                crate::storage::regex::CAPABILITY_ID,
                 update::agent::CAPABILITY_ID,
             ]),
         }
