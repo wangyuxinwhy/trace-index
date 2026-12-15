@@ -42,7 +42,7 @@ You can also add reusable custom `.sql` templates under `<config_dir>/templates/
 
 Key built-in template defaults:
 - `recent-sessions` sorts by latest item activity (`last_occurred_at`, falling back to `created_at`), and `since` / `until` filter item activity (`items.occurred_at`) so long-lived sessions and runtimes without `created_at` remain discoverable.
-- `search-tool-calls` (Format 6+) searches or lists `agent.tool_call` and `agent.tool_call.shell` calls paired with `tool.output` status in recency order; when `query` is supplied, it uses `tool_call_search(search_query(...))` candidate lookup plus case-insensitive exact substring verification and match-centered `input_preview` over bounded tool arguments/commands (`query` does not search `tool_name`; use `tool_name` to filter by tool name).
+- `search-tool-calls` (Format 6+) searches or lists `agent.tool_call` and `agent.tool_call.shell` calls paired with `tool.output` status in recency order; when `query` is supplied, it uses `tool_call_search(search_query(...))` candidate lookup over bounded input prefixes (first 1,024 bytes per argument leaf/command, up to 4,096 pre-tokenized bytes per call) plus case-insensitive exact substring verification and match-centered `input_preview` (`query` does not search `tool_name` and is not exhaustive on long payloads — use `tool_name` to filter by tool name, or narrow by `tool_name`/`runtime`/`session`/time and scan `items.semantic` for exhaustive checks).
 - `search-tool-outputs` searches or inspects `tool.output` items (which are intentionally excluded from `item_search` and `tool_call_search` FTS) paired with their calling tool metadata (`call_item_id`, `tool_name`, `command_or_args`, `exit_code`, `failed`, `runtime_truncated`) and match-centered previews.
 - `session-loops` maps a session's loops in canonical order with UTC start timestamp, item/tool/failure counts, outcome, model, and bounded `human.request` / `agent.final_answer` previews before expanding full transcripts (omits session-level items without a `loop_id`).
 - `session-transcript` defaults to the conversation spine (excluding `runtime.*`, `agent.reasoning`, tools, and provenance columns unless enabled via `include_runtime`, `include_reasoning`, `include_tools`, `include_provenance`, or explicit `roles`) and supports `since` / `until` time-window filtering.
@@ -257,43 +257,9 @@ Keep the instant in machine-facing output and convert only when a person reads t
 
 There is no derived tool-call View. Calls and outputs remain separate Items so the timeline stays truthful. A Tool Output points back to its call through `semantic.value.call_item_id` when the Runtime supplied enough evidence to resolve it.
 
-Tool names and shell classification differ across Runtimes, and a Runtime's tools can span both `agent.tool_call` and `agent.tool_call.shell`. When auditing tool activity across a corpus, narrow in three steps instead of scanning raw `items.semantic` text:
+Tool names and shell classification differ across Runtimes, and a Runtime's tools can span both `agent.tool_call` and `agent.tool_call.shell`. Before writing custom tool-call SQL, inspect the actual `(runtime, call_role, tool_name)` distribution and outcome coverage with `trace-index query template run tool-usage --format tsv`, or sample calls paired with `tool.output` status with `trace-index query template run search-tool-calls --format tsv` (filtering by `-p query=...`, `-p tool_name=...`, `-p failed_only=true`, `-p runtime=...`, or `-p session=...`).
 
-1. Inspect the actual `(runtime, call_role, tool_name)` distribution and outcome coverage with `trace-index query template run tool-usage --format tsv`.
-2. Sample matching tool calls and paired output status with `trace-index query template run search-tool-calls -p query='target-token' --format tsv` (or filter by `-p tool_name=...`, `-p failed_only=true`, `-p runtime=...`, or `-p session=...`; `query` searches bounded tool arguments and shell commands on Format 6+, not `tool_name`).
-3. When you need to extract and aggregate structured tokens across matching tool call inputs from every Runtime, combine `tool_call_search(search_query('...'))` with exact verification, `regexp_extract_all(...)`, and `json_each(...)` in custom `query run` SQL:
-
-```sql
-WITH candidates AS (
-  SELECT c.item_id,
-         c.session_id,
-         json_extract(c.semantic, '$.value.tool_name') AS tool_name,
-         CAST(
-           COALESCE(
-             json_extract(c.semantic, '$.value.shell_fragments[0].text.value'),
-             json_extract(c.semantic, '$.value.arguments')
-           ) AS TEXT
-         ) AS input_text
-  FROM tool_call_search(search_query('target-token')) AS fts
-  JOIN items AS c ON c.item_id = fts.rowid
-  WHERE json_extract(c.semantic, '$.role')
-        IN ('agent.tool_call', 'agent.tool_call.shell')
-)
-SELECT s.runtime,
-       c.tool_name,
-       m.value AS extracted_value,
-       COUNT(*) AS occurrences,
-       COUNT(DISTINCT c.item_id) AS calls
-FROM candidates AS c
-JOIN sessions AS s USING (session_id)
-JOIN json_each(
-  regexp_extract_all(c.input_text, 'target-token/([a-z0-9_-]+)', 1)
-) AS m
-WHERE instr(lower(COALESCE(c.input_text, '')), 'target-token') > 0
-GROUP BY s.runtime, c.tool_name, m.value
-ORDER BY calls DESC, occurrences DESC
-LIMIT 20;
-```
+For custom SQL over `tool_call_search(search_query('...'))` candidates, see `trace-index docs get how-to/search-literals --section 'Search tool call inputs'`; for pattern extraction over narrowed rows, see [Match and extract patterns with regular expressions](#match-and-extract-patterns-with-regular-expressions) below. Because `tool_call_search` indexes only bounded input prefixes (up to 1,024 bytes per string argument leaf or command and 4,096 pre-tokenized bytes per call), counts derived from `tool_call_search` are **lower bounds** rather than exhaustive corpus totals — for an exhaustive search or exact count, narrow by `tool_name`, `runtime`, `session`, or time and scan `items.semantic` with `instr()` or `REGEXP`.
 
 Join tool calls directly to `tool.output` Items so SQLite probes the `call_item_id` expression index:
 

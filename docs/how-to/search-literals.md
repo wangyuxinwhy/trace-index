@@ -219,7 +219,9 @@ Upgrade Format 5 in place (or rebuild older Format 2–4 databases) to Format 6 
 
 ## Search tool call inputs
 
-On Storage Format 6+, `tool_call_search(search_query('...'))` indexes bounded input text from `agent.tool_call` (JSON string leaves of `arguments`) and `agent.tool_call.shell` (shell command text), using the same `detail='full'` pre-tokenized term index and `bm25(tool_call_search)` ranking as `item_search`. It intentionally excludes `tool_name` and `tool.output`.
+On Storage Format 6+, `tool_call_search(search_query('...'))` indexes bounded prefixes of input text from `agent.tool_call` (JSON string leaves of `arguments`) and `agent.tool_call.shell` (root shell command text), using the same `detail='full'` pre-tokenized term index and `bm25(tool_call_search)` ranking as `item_search`. It intentionally excludes `tool_name` and `tool.output`.
+
+Indexing is prefix-bounded per call: each string leaf or shell command contributes at most its first 1,024 UTF-8 bytes (cut on a token boundary), shorter leaves (`<= 1,024` bytes) are emitted before truncated longer leaves, and total pre-tokenized output per call is capped at 4,096 bytes (CJK text can reach this limit sooner due to bigram expansion). Consequently, a miss in `tool_call_search` does not prove absence in long payloads, and counts over `tool_call_search` candidates are lower bounds rather than exhaustive corpus totals. For an exhaustive search or exact count, narrow by `tool_name`, `runtime`, `session`, or time and scan `items.semantic` with `instr()` or `REGEXP`.
 
 For common tool-call searches, start with the built-in `search-tool-calls` template (pass `-p tool_name=...` when filtering by tool name, since `query` searches only tool arguments and commands):
 
@@ -242,7 +244,7 @@ WITH candidates AS MATERIALIZED (
          json_extract(c.semantic, '$.value.tool_name') AS tool_name,
          CAST(
            COALESCE(
-             json_extract(c.semantic, '$.value.shell_fragments[0].text.value'),
+             NULLIF(json_extract(c.semantic, '$.value.shell_fragments[0].text.value'), ''),
              json_extract(c.semantic, '$.value.arguments')
            ) AS TEXT
          ) AS input_text

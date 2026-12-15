@@ -1609,6 +1609,10 @@ fn search_tool_calls_parses_renders_and_enforces_min_format_6() {
         err.to_string().contains("requires Storage Format 6"),
         "{err}"
     );
+    assert!(
+        err.to_string().contains("trace-index index sync"),
+        "Format 5 rejection should include in-place upgrade hint: {err}"
+    );
 }
 
 #[test]

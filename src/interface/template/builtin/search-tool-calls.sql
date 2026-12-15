@@ -1,12 +1,12 @@
 /* trace-index-template
 name = "search-tool-calls"
-description = "Search or list agent.tool_call and agent.tool_call.shell calls paired with tool.output status; when query is supplied (Format 6+), uses tool_call_search candidates + exact substring verification over bounded tool input arguments/commands (query does NOT search tool_name — use tool_name to filter by tool name)"
+description = "Search or list agent.tool_call and agent.tool_call.shell calls paired with tool.output status; when query is supplied (Format 6+), uses tool_call_search candidates over bounded input prefixes (first 1,024 bytes per leaf/command, up to 4,096 pre-tokenized bytes per call; not exhaustive on long payloads) + exact substring verification (query does NOT search tool_name — use tool_name to filter by tool name)"
 min_format = 6
 default_limit = 20
 
 [params.query]
 type = "string"
-description = "Optional case-insensitive literal substring filter over tool input arguments/shell commands (uses tool_call_search(search_query()) candidates + exact substring verification and match-centered preview; does NOT search tool_name)"
+description = "Optional case-insensitive literal substring filter over tool input arguments/shell commands (uses tool_call_search(search_query()) candidates over bounded prefixes — first 1,024 bytes per leaf/command, up to 4,096 pre-tokenized bytes per call — plus exact substring verification and match-centered preview; a miss does not prove absence in long payloads, and query does NOT search tool_name)"
 
 [params.tool_name]
 type = "string"
@@ -59,7 +59,7 @@ WITH candidates AS (
         json_extract(c.semantic, '$.value.tool_name') AS tool_name,
         CAST(
             COALESCE(
-                json_extract(c.semantic, '$.value.shell_fragments[0].text.value'),
+                NULLIF(json_extract(c.semantic, '$.value.shell_fragments[0].text.value'), ''),
                 json_extract(c.semantic, '$.value.arguments')
             ) AS TEXT
         ) AS input_text

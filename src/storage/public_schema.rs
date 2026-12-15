@@ -246,12 +246,15 @@ public_virtual_table! {
 }
 
 public_virtual_table! {
-    /// Term-oriented FTS5 candidate index (Format 6+) over bounded, pre-tokenized
-    /// `agent.tool_call` argument string leaves and `agent.tool_call.shell` command
-    /// text (excludes `tool_name` and `tool.output`) with `bm25()` ranking. `rowid`
-    /// is the matching `items.item_id`; query with `tool_call_search(search_query('...'))`
-    /// (or `WHERE tool_call_search MATCH search_query('...')`) and exact-check
-    /// candidate text against `items.semantic`.
+    /// Term-oriented FTS5 candidate index (Format 6+) over bounded prefixes of
+    /// pre-tokenized `agent.tool_call` argument string leaves and
+    /// `agent.tool_call.shell` command text (up to 1,024 bytes per leaf/command,
+    /// 4,096 pre-tokenized bytes per call; excludes `tool_name` and `tool.output`)
+    /// with `bm25()` ranking. `rowid` is the matching `items.item_id`; query with
+    /// `tool_call_search(search_query('...'))` (or `WHERE tool_call_search MATCH search_query('...')`)
+    /// and exact-check candidate text against `items.semantic`. A miss does not
+    /// prove absence in long payloads; narrow by `tool_name`, `runtime`, `session`,
+    /// or time and scan `items.semantic` for exhaustive matching.
     pub(crate) const TOOL_CALL_SEARCH = "tool_call_search" {
         /// Contentless FTS MATCH operand. Reading it returns NULL; obtain exact
         /// tool input text from `items.semantic`.

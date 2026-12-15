@@ -316,8 +316,13 @@ pub(crate) fn render_template(
 ) -> Result<TemplateRenderReport> {
     let storage_format = store.storage_format()?;
     if storage_format < entry.parsed.header.min_format {
+        let upgrade_hint = if storage_format == 5 && entry.parsed.header.min_format == 6 {
+            "; run `trace-index index sync` once to upgrade Format 5 to Format 6 in place without re-scanning sources"
+        } else {
+            ""
+        };
         bail!(
-            "template {:?} requires Storage Format {} or newer (this database is Format {storage_format})",
+            "template {:?} requires Storage Format {} or newer (this database is Format {storage_format}){upgrade_hint}",
             entry.parsed.header.name,
             entry.parsed.header.min_format
         );
