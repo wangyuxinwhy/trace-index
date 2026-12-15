@@ -39,6 +39,7 @@ const BUILTIN_SOURCES: &[(&str, &str)] = &[
     ("item-context", include_str!("builtin/item-context.sql")),
     ("read-items", include_str!("builtin/read-items.sql")),
     ("shell-calls", include_str!("builtin/shell-calls.sql")),
+    ("tool-usage", include_str!("builtin/tool-usage.sql")),
     (
         "recent-sessions",
         include_str!("builtin/recent-sessions.sql"),

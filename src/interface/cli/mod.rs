@@ -1,7 +1,8 @@
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum, builder::RangedU64ValueParser};
 
 use crate::indexing::telemetry::{ProgressMode, StderrProgress};
 
@@ -15,6 +16,10 @@ const DEFAULT_MAX_RECORD_READ_BYTES: u64 = 16 * 1024 * 1024;
 const DEFAULT_MAX_VALUE_BYTES: usize = 16 * 1024;
 const DEFAULT_MAX_ASSET_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SQL_INPUT_BYTES: usize = 1024 * 1024;
+const LIMIT_RANGE: RangeInclusive<u64> = 1..=10_000;
+const MAX_CELL_BYTES_RANGE: RangeInclusive<u64> = 1..=1_048_576;
+const MAX_OUTPUT_BYTES_RANGE: RangeInclusive<u64> = 1_024..=16_777_216;
+const TIMEOUT_SECONDS_RANGE: RangeInclusive<u64> = 1..=300;
 pub(crate) const ROOT_AFTER_HELP: &str = r"Start here (for Agents):
   trace-index query template run recent-sessions --format tsv
   trace-index query template run search-sessions -p query='<TERMS>' --format tsv
@@ -33,6 +38,7 @@ pub(crate) const ROOT_AFTER_HELP: &str = r"Start here (for Agents):
     item-context         Neighborhood around one item_id across its session (item_id*, window, include_reasoning, include_provenance, max_chars)
     read-items           Read bounded or paged verbatim text for verified item_ids (item_ids*, offset, max_chars, include_provenance)
     shell-calls          Audit shell calls + paired tool.output (program, session, runtime, since, until, failed_only, max_chars)
+    tool-usage           Aggregate tool calls across runtimes and call roles (runtime, session, since, until, include_failures)
 
   User templates for recurring read-only SQL live under <templates_dir>/<name>.sql
   (see `query template list` and `docs get how-to/query-evidence`; derive from
@@ -146,8 +152,11 @@ Examples:
 
 const INDEX_STATUS_AFTER_HELP: &str = r"Behavior:
   Opens the selected existing database read-only. It does not discover or
-  synchronize traces. The result includes Source coverage, freshness, live
-  index watch status for this database, and the stored indexing policy when
+  synchronize traces. The result includes Source coverage, freshness,
+  stale_projection_sources (omitted when zero; counts indexed Sources whose
+  stored projection revision predates the current Adapter and will be
+  re-projected automatically by `index sync`), live index watch status for
+  this database, observed semantic roles, and the stored indexing policy when
   one has been established.
 
 Example:
@@ -780,20 +789,35 @@ struct QueryTemplateRunArgs {
     #[arg(long, value_enum, default_value_t = QueryFormat::Json)]
     format: QueryFormat,
 
-    /// Override the template's default row limit.
-    #[arg(long, value_parser = parse_limit)]
+    #[arg(
+        long,
+        help = range_help("Override the template's default row limit", &LIMIT_RANGE),
+        value_parser = bounded_usize_parser(LIMIT_RANGE)
+    )]
     limit: Option<usize>,
 
-    /// Maximum UTF-8 bytes returned for one text or blob cell.
-    #[arg(long, default_value_t = DEFAULT_MAX_TEXT_BYTES, value_parser = parse_cell_bytes)]
+    #[arg(
+        long,
+        default_value_t = DEFAULT_MAX_TEXT_BYTES,
+        help = range_help("Maximum UTF-8 bytes returned for one text or blob cell", &MAX_CELL_BYTES_RANGE),
+        value_parser = bounded_usize_parser(MAX_CELL_BYTES_RANGE)
+    )]
     max_cell_bytes: usize,
 
-    /// Maximum serialized bytes returned across query rows.
-    #[arg(long, default_value_t = DEFAULT_MAX_OUTPUT_BYTES, value_parser = parse_output_bytes)]
+    #[arg(
+        long,
+        default_value_t = DEFAULT_MAX_OUTPUT_BYTES,
+        help = range_help("Maximum serialized bytes returned across query rows", &MAX_OUTPUT_BYTES_RANGE),
+        value_parser = bounded_usize_parser(MAX_OUTPUT_BYTES_RANGE)
+    )]
     max_output_bytes: usize,
 
-    /// Abort the query after this many seconds.
-    #[arg(long, default_value_t = 30, value_parser = parse_timeout_seconds)]
+    #[arg(
+        long,
+        default_value_t = 30,
+        help = range_help("Abort the query after this many seconds", &TIMEOUT_SECONDS_RANGE),
+        value_parser = bounded_usize_parser(TIMEOUT_SECONDS_RANGE)
+    )]
     timeout_seconds: usize,
 }
 
@@ -839,20 +863,36 @@ struct QueryRunArgs {
     #[arg(long, value_enum, default_value_t = QueryFormat::Json)]
     format: QueryFormat,
 
-    /// Maximum rows returned.
-    #[arg(long, default_value_t = 1_000, value_parser = parse_limit)]
+    #[arg(
+        long,
+        default_value_t = 1_000,
+        help = range_help("Maximum rows returned", &LIMIT_RANGE),
+        value_parser = bounded_usize_parser(LIMIT_RANGE)
+    )]
     limit: usize,
 
-    /// Maximum UTF-8 bytes returned for one text or blob cell.
-    #[arg(long, default_value_t = DEFAULT_MAX_TEXT_BYTES, value_parser = parse_cell_bytes)]
+    #[arg(
+        long,
+        default_value_t = DEFAULT_MAX_TEXT_BYTES,
+        help = range_help("Maximum UTF-8 bytes returned for one text or blob cell", &MAX_CELL_BYTES_RANGE),
+        value_parser = bounded_usize_parser(MAX_CELL_BYTES_RANGE)
+    )]
     max_cell_bytes: usize,
 
-    /// Maximum serialized bytes returned across query rows.
-    #[arg(long, default_value_t = DEFAULT_MAX_OUTPUT_BYTES, value_parser = parse_output_bytes)]
+    #[arg(
+        long,
+        default_value_t = DEFAULT_MAX_OUTPUT_BYTES,
+        help = range_help("Maximum serialized bytes returned across query rows", &MAX_OUTPUT_BYTES_RANGE),
+        value_parser = bounded_usize_parser(MAX_OUTPUT_BYTES_RANGE)
+    )]
     max_output_bytes: usize,
 
-    /// Abort the query after this many seconds.
-    #[arg(long, default_value_t = 30, value_parser = parse_timeout_seconds)]
+    #[arg(
+        long,
+        default_value_t = 30,
+        help = range_help("Abort the query after this many seconds", &TIMEOUT_SECONDS_RANGE),
+        value_parser = bounded_usize_parser(TIMEOUT_SECONDS_RANGE)
+    )]
     timeout_seconds: usize,
 }
 
@@ -887,12 +927,20 @@ struct RecordInspectArgs {
     #[arg(long, default_value_t = DEFAULT_MAX_RECORD_READ_BYTES)]
     max_record_bytes: u64,
 
-    /// Maximum bytes retained for one scalar string value.
-    #[arg(long, default_value_t = DEFAULT_MAX_VALUE_BYTES, value_parser = parse_cell_bytes)]
+    #[arg(
+        long,
+        default_value_t = DEFAULT_MAX_VALUE_BYTES,
+        help = range_help("Maximum bytes retained for one scalar string value", &MAX_CELL_BYTES_RANGE),
+        value_parser = bounded_usize_parser(MAX_CELL_BYTES_RANGE)
+    )]
     max_value_bytes: usize,
 
-    /// Maximum bytes retained for the structural representation.
-    #[arg(long, default_value_t = DEFAULT_MAX_OUTPUT_BYTES, value_parser = parse_output_bytes)]
+    #[arg(
+        long,
+        default_value_t = DEFAULT_MAX_OUTPUT_BYTES,
+        help = range_help("Maximum bytes retained for the structural representation", &MAX_OUTPUT_BYTES_RANGE),
+        value_parser = bounded_usize_parser(MAX_OUTPUT_BYTES_RANGE)
+    )]
     max_output_bytes: usize,
 }
 
@@ -944,8 +992,12 @@ struct AssetExtractArgs {
     force: bool,
 }
 
-fn parse_limit(value: &str) -> Result<usize, String> {
-    parse_bounded_usize(value, 1, 10_000, "limit")
+fn bounded_usize_parser(range: RangeInclusive<u64>) -> RangedU64ValueParser<usize> {
+    RangedU64ValueParser::<usize>::new().range(range)
+}
+
+fn range_help(description: &str, range: &RangeInclusive<u64>) -> String {
+    format!("{description} (valid: {}..={})", range.start(), range.end())
 }
 
 fn parse_positive_usize(value: &str) -> Result<usize, String> {
@@ -961,20 +1013,8 @@ fn parse_positive_usize(value: &str) -> Result<usize, String> {
         })
 }
 
-fn parse_cell_bytes(value: &str) -> Result<usize, String> {
-    parse_bounded_usize(value, 1, 1024 * 1024, "max-cell-bytes")
-}
-
-fn parse_output_bytes(value: &str) -> Result<usize, String> {
-    parse_bounded_usize(value, 1024, 16 * 1024 * 1024, "max-output-bytes")
-}
-
 fn parse_asset_bytes(value: &str) -> Result<usize, String> {
     parse_bounded_usize(value, 1, 1024 * 1024 * 1024, "max-bytes")
-}
-
-fn parse_timeout_seconds(value: &str) -> Result<usize, String> {
-    parse_bounded_usize(value, 1, 300, "timeout-seconds")
 }
 
 fn parse_debounce_ms(value: &str) -> Result<u64, String> {
@@ -1020,7 +1060,12 @@ fn parse_bounded_usize(
 
 #[cfg(test)]
 mod tests {
-    use super::ROOT_AFTER_HELP;
+    use clap::{CommandFactory, Parser, error::ErrorKind};
+
+    use super::{
+        Cli, LIMIT_RANGE, MAX_CELL_BYTES_RANGE, MAX_OUTPUT_BYTES_RANGE, ROOT_AFTER_HELP,
+        TIMEOUT_SECONDS_RANGE,
+    };
     use crate::domain::SEMANTIC_ROLES;
 
     #[test]
@@ -1031,6 +1076,115 @@ mod tests {
                 "root Help does not explain Semantic role `{}`",
                 role.as_str()
             );
+        }
+    }
+
+    #[test]
+    fn query_help_and_parser_share_single_source_numeric_bounds() {
+        let mut root = Cli::command();
+        for path in [&["query", "run"][..], &["query", "template", "run"][..]] {
+            let mut cmd = root.clone();
+            for segment in path {
+                cmd = cmd
+                    .find_subcommand(segment)
+                    .unwrap_or_else(|| panic!("missing subcommand {segment}"))
+                    .clone();
+            }
+            let rendered = cmd.render_long_help().to_string();
+            for range in [
+                &LIMIT_RANGE,
+                &MAX_CELL_BYTES_RANGE,
+                &MAX_OUTPUT_BYTES_RANGE,
+                &TIMEOUT_SECONDS_RANGE,
+            ] {
+                let needle = format!("valid: {}..={}", range.start(), range.end());
+                assert!(
+                    rendered.contains(&needle),
+                    "`{}` help missing `{needle}`:\n{rendered}",
+                    path.join(" ")
+                );
+            }
+        }
+        // Keep root used cleanly.
+        let _ = root.render_usage();
+
+        // Valid boundary values parse cleanly on both commands.
+        for args in [
+            vec![
+                "trace-index",
+                "query",
+                "run",
+                "SELECT 1",
+                "--limit",
+                "1",
+                "--max-cell-bytes",
+                "1",
+                "--max-output-bytes",
+                "1024",
+                "--timeout-seconds",
+                "1",
+            ],
+            vec![
+                "trace-index",
+                "query",
+                "run",
+                "SELECT 1",
+                "--limit",
+                "10000",
+                "--max-cell-bytes",
+                "1048576",
+                "--max-output-bytes",
+                "16777216",
+                "--timeout-seconds",
+                "300",
+            ],
+            vec![
+                "trace-index",
+                "query",
+                "template",
+                "run",
+                "tool-usage",
+                "--limit",
+                "10000",
+                "--max-cell-bytes",
+                "1048576",
+                "--max-output-bytes",
+                "16777216",
+                "--timeout-seconds",
+                "300",
+            ],
+        ] {
+            Cli::try_parse_from(args).expect("boundary args should parse");
+        }
+
+        // Out-of-range values fail with ValueValidation (Clap exit code 2).
+        for (flag, bad_value, range) in [
+            ("--limit", "0", &LIMIT_RANGE),
+            ("--limit", "10001", &LIMIT_RANGE),
+            ("--max-cell-bytes", "0", &MAX_CELL_BYTES_RANGE),
+            ("--max-cell-bytes", "1048577", &MAX_CELL_BYTES_RANGE),
+            ("--max-output-bytes", "1023", &MAX_OUTPUT_BYTES_RANGE),
+            ("--max-output-bytes", "16777217", &MAX_OUTPUT_BYTES_RANGE),
+            ("--timeout-seconds", "0", &TIMEOUT_SECONDS_RANGE),
+            ("--timeout-seconds", "301", &TIMEOUT_SECONDS_RANGE),
+        ] {
+            for base in [
+                vec!["trace-index", "query", "run", "SELECT 1"],
+                vec!["trace-index", "query", "template", "run", "tool-usage"],
+            ] {
+                let mut argv = base;
+                argv.push(flag);
+                argv.push(bad_value);
+                let err = Cli::try_parse_from(&argv).expect_err("out-of-range must fail");
+                assert_eq!(err.kind(), ErrorKind::ValueValidation, "{err}");
+                assert_eq!(err.exit_code(), 2, "{err}");
+                let rendered = err.to_string();
+                let expected = format!("{}..={}", range.start(), range.end());
+                assert!(
+                    rendered.contains(&expected),
+                    "error for {flag} {bad_value} missing range `{expected}`: {rendered}"
+                );
+            }
         }
     }
 }

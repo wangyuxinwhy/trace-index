@@ -160,10 +160,9 @@ pub fn query_sql_with_params(
         .connection()
         .progress_handler(0, None::<fn() -> bool>)?;
     match result {
-        Err(error) if is_query_interrupted(&error) => Err(error.context(format!(
-            "query exceeded the {}-second timeout; narrow by source, project, actor, or time, or estimate candidate density with COUNT or GROUP BY before fetching rows",
-            timeout.as_secs_f64()
-        ))),
+        Err(error) if is_query_interrupted(&error) => {
+            Err(error.context(format_timeout_diagnostic(store, sql, params, timeout)))
+        }
         Err(error) if has_literal_newline_escape(sql) && is_unrecognized_token(&error) => {
             Err(error.context(
                 "SQL contains a literal `\\n`; pass real newlines with `--stdin` and a quoted heredoc, or use `--file`",
@@ -203,6 +202,577 @@ pub fn query_sql_with_params(
         }
         result => result,
     }
+}
+
+const EXPLAIN_TIMEOUT: Duration = Duration::from_millis(50);
+const MAX_EXPLAIN_PLAN_ROWS: usize = 64;
+const MAX_PLAN_FINDINGS: usize = 12;
+
+fn format_timeout_diagnostic(
+    store: &Store,
+    sql: &str,
+    params: &BTreeMap<String, SqlParamValue>,
+    timeout: Duration,
+) -> String {
+    let mut message = format!(
+        "query exceeded the {}-second timeout; narrow by runtime, session_id, semantic.role, or occurred_at, or estimate candidate density with COUNT or GROUP BY before fetching rows",
+        timeout.as_secs_f64()
+    );
+    if let Some(rows) = explain_query_plan_rows(store, sql, params) {
+        let findings = summarize_timeout_plan(sql, &rows);
+        if !findings.is_empty() {
+            message.push_str("\nQuery plan diagnostics:\n");
+            for (index, finding) in findings.iter().enumerate() {
+                if index > 0 {
+                    message.push('\n');
+                }
+                message.push_str("  - ");
+                message.push_str(finding);
+            }
+        }
+    }
+    message
+}
+
+/// Runs a bounded `EXPLAIN QUERY PLAN` strictly on query timeout so callers
+/// receive public-level plan diagnostics without adding any overhead to normal
+/// queries or exposing private storage table/index names.
+fn explain_query_plan_rows(
+    store: &Store,
+    sql: &str,
+    params: &BTreeMap<String, SqlParamValue>,
+) -> Option<Vec<(i64, i64, String)>> {
+    let connection = store.connection();
+    let explain_sql = format!("EXPLAIN QUERY PLAN {sql}");
+    let executing = Arc::new(AtomicBool::new(false));
+    let authorizer_executing = Arc::clone(&executing);
+    let started = Instant::now();
+
+    if connection
+        .progress_handler(1_000, Some(move || started.elapsed() >= EXPLAIN_TIMEOUT))
+        .is_err()
+    {
+        return None;
+    }
+    if connection
+        .authorizer(Some(move |context: AuthContext<'_>| {
+            authorize_read_only_query(context, authorizer_executing.load(Ordering::Relaxed))
+        }))
+        .is_err()
+    {
+        let _ = connection.progress_handler(0, None::<fn() -> bool>);
+        return None;
+    }
+
+    let plan = (|| -> Result<Option<Vec<(i64, i64, String)>>> {
+        let mut statement = connection.prepare(&explain_sql)?;
+        if !statement.readonly() {
+            return Ok(None);
+        }
+        bind_named_parameters(&mut statement, params)?;
+        executing.store(true, Ordering::Relaxed);
+        let mut rows = statement.raw_query();
+        let mut collected = Vec::new();
+        while let Some(row) = rows.next()? {
+            if collected.len() >= MAX_EXPLAIN_PLAN_ROWS {
+                break;
+            }
+            let id: i64 = row.get(0)?;
+            let parent: i64 = row.get(1)?;
+            let detail: String = row.get(3)?;
+            collected.push((id, parent, detail));
+        }
+        Ok((!collected.is_empty()).then_some(collected))
+    })();
+
+    executing.store(false, Ordering::Relaxed);
+    let _ = connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    let _ = connection.progress_handler(0, None::<fn() -> bool>);
+    plan.ok().flatten()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanTarget<'a> {
+    PublicRelation(&'static str),
+    AmbiguousPublicRelation,
+    Cte(&'a str),
+    Subquery,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallItemIdSeekStatus {
+    NotApplicable,
+    MissingSeek,
+    Reported,
+}
+
+struct PlanSummaryContext<'a> {
+    sql_identifiers: BTreeSet<String>,
+    cte_names: BTreeSet<&'a str>,
+    view_internal_subqueries: BTreeSet<&'a str>,
+    recursive_parents: BTreeSet<i64>,
+    call_item_id_seek: CallItemIdSeekStatus,
+    scanned_items: bool,
+    findings: Vec<String>,
+    seen: BTreeSet<String>,
+}
+
+impl PlanSummaryContext<'_> {
+    fn push(&mut self, finding: String) {
+        if self.findings.len() < MAX_PLAN_FINDINGS && self.seen.insert(finding.clone()) {
+            self.findings.push(finding);
+        }
+    }
+}
+
+fn is_synthetic_subquery_name(name: &str) -> bool {
+    name.starts_with('(') || name.eq_ignore_ascii_case("SUBQUERY")
+}
+
+fn is_view_internal_table(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "item_records" | "session_sources" | "session_parents"
+    )
+}
+
+fn collect_view_internal_subqueries(rows: &[(i64, i64, String)]) -> BTreeSet<&str> {
+    let parent_by_id: BTreeMap<i64, i64> =
+        rows.iter().map(|(id, parent, _)| (*id, *parent)).collect();
+    let detail_by_id: BTreeMap<i64, &str> = rows
+        .iter()
+        .map(|(id, _, detail)| (*id, detail.as_str()))
+        .collect();
+    let mut children_by_parent: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for (id, parent, _) in rows {
+        children_by_parent.entry(*parent).or_default().push(*id);
+    }
+
+    let mut internal = BTreeSet::new();
+    for (id, parent, detail) in rows {
+        let Some(name) = detail
+            .strip_prefix("MATERIALIZE ")
+            .or_else(|| detail.strip_prefix("CO-ROUTINE "))
+            .and_then(|rest| rest.split_whitespace().next())
+        else {
+            continue;
+        };
+        if !is_synthetic_subquery_name(name) {
+            continue;
+        }
+        // Public views (`items.record_ids`, `sessions.source_ids`, `forked_from`,
+        // `delegated_from`) expand into correlated scalar subqueries backed solely
+        // by private normalization tables (`item_records`, `session_sources`,
+        // `session_parents`). Never surface those view-internal subqueries as
+        // caller CTEs or subqueries.
+        let mut under_correlated_scalar = false;
+        let mut cursor = *parent;
+        while let Some(&anc_detail) = detail_by_id.get(&cursor) {
+            if anc_detail.starts_with("CORRELATED SCALAR SUBQUERY") {
+                under_correlated_scalar = true;
+                break;
+            }
+            let Some(&next) = parent_by_id.get(&cursor) else {
+                break;
+            };
+            if next == cursor {
+                break;
+            }
+            cursor = next;
+        }
+        if !under_correlated_scalar {
+            continue;
+        }
+
+        let mut stack = vec![*id];
+        let mut saw_table = false;
+        let mut all_view_internal = true;
+        while let Some(node) = stack.pop() {
+            if let Some(children) = children_by_parent.get(&node) {
+                for &child in children {
+                    stack.push(child);
+                    if let Some(&child_detail) = detail_by_id.get(&child)
+                        && let Some(rest) = child_detail
+                            .strip_prefix("SEARCH ")
+                            .or_else(|| child_detail.strip_prefix("SCAN "))
+                        && let Some(target) = rest.split_whitespace().next()
+                    {
+                        saw_table = true;
+                        if !is_view_internal_table(target) {
+                            all_view_internal = false;
+                        }
+                    }
+                }
+            }
+        }
+        if saw_table && all_view_internal {
+            internal.insert(name);
+        }
+    }
+    internal
+}
+
+fn summarize_timeout_plan(sql: &str, rows: &[(i64, i64, String)]) -> Vec<String> {
+    let sql_identifiers = collect_sql_identifiers(sql);
+    let view_internal_subqueries = collect_view_internal_subqueries(rows);
+    let mut cte_names: BTreeSet<&str> = BTreeSet::new();
+    let mut recursive_parents: BTreeSet<i64> = BTreeSet::new();
+
+    for (_, parent, detail) in rows {
+        if let Some(name) = detail
+            .strip_prefix("MATERIALIZE ")
+            .or_else(|| detail.strip_prefix("CO-ROUTINE "))
+            .and_then(|rest| rest.split_whitespace().next())
+            && !is_private_storage_name(name)
+            && !is_synthetic_subquery_name(name)
+            && sql_identifiers.contains(&name.to_ascii_lowercase())
+        {
+            cte_names.insert(name);
+        }
+        if detail.contains("RECURSIVE STEP") {
+            recursive_parents.insert(*parent);
+        }
+    }
+
+    let used_call_item_id_index = rows.iter().any(|(_, _, detail)| {
+        detail.starts_with("SEARCH ") && detail.contains("items_call_item_id")
+    });
+    let call_item_id_seek = if sql.contains("call_item_id") && !used_call_item_id_index {
+        CallItemIdSeekStatus::MissingSeek
+    } else {
+        CallItemIdSeekStatus::NotApplicable
+    };
+    let mut ctx = PlanSummaryContext {
+        sql_identifiers,
+        cte_names,
+        view_internal_subqueries,
+        recursive_parents,
+        call_item_id_seek,
+        scanned_items: false,
+        findings: Vec::new(),
+        seen: BTreeSet::new(),
+    };
+
+    for (id, _, detail) in rows {
+        summarize_plan_row(*id, detail, &mut ctx);
+    }
+    append_sql_plan_hints(sql, &mut ctx);
+    ctx.findings
+}
+
+fn summarize_plan_row(id: i64, detail: &str, ctx: &mut PlanSummaryContext<'_>) {
+    if let Some(name) = detail
+        .strip_prefix("MATERIALIZE ")
+        .and_then(|rest| rest.split_whitespace().next())
+    {
+        if ctx.cte_names.contains(name) {
+            if ctx.recursive_parents.contains(&id) {
+                ctx.push(format!("materializes recursive CTE `{name}`"));
+            } else {
+                ctx.push(format!(
+                    "materializes CTE `{name}` (prevents index seeks into it)"
+                ));
+            }
+        } else if is_synthetic_subquery_name(name) && !ctx.view_internal_subqueries.contains(name) {
+            ctx.push("materializes a subquery (prevents index seeks into it)".to_owned());
+        }
+        return;
+    }
+
+    if let Some(name) = detail
+        .strip_prefix("CO-ROUTINE ")
+        .and_then(|rest| rest.split_whitespace().next())
+    {
+        if ctx.recursive_parents.contains(&id) && ctx.cte_names.contains(name) {
+            ctx.push(format!("executes recursive CTE `{name}`"));
+        }
+        return;
+    }
+
+    if let Some(rest) = detail.strip_prefix("SCAN ") {
+        summarize_scan_row(rest, ctx);
+        return;
+    }
+
+    if let Some(rest) = detail.strip_prefix("SEARCH ") {
+        summarize_automatic_index_row(rest, ctx);
+        return;
+    }
+
+    if let Some(clause) = detail.strip_prefix("USE TEMP B-TREE FOR ") {
+        let safe_clause = clause.trim();
+        if !safe_clause.is_empty()
+            && safe_clause
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte == b' ')
+        {
+            ctx.push(format!("uses a temporary B-tree for {safe_clause}"));
+        } else {
+            ctx.push("uses a temporary B-tree for sorting or grouping".to_owned());
+        }
+    }
+}
+
+fn summarize_scan_row(rest: &str, ctx: &mut PlanSummaryContext<'_>) {
+    if rest.contains("CONSTANT ROW") {
+        return;
+    }
+    let is_left_join = rest.contains("LEFT-JOIN");
+    let is_index_scan = rest.contains("USING INDEX") || rest.contains("USING COVERING INDEX");
+    let target_token = rest.split_whitespace().next().unwrap_or_default();
+    match translate_plan_target(
+        target_token,
+        &ctx.sql_identifiers,
+        &ctx.cte_names,
+        &ctx.view_internal_subqueries,
+    ) {
+        Some(PlanTarget::PublicRelation(relation)) => {
+            if relation == "items" {
+                ctx.scanned_items = true;
+            }
+            if relation == "items" && is_left_join {
+                if ctx.call_item_id_seek == CallItemIdSeekStatus::MissingSeek {
+                    ctx.call_item_id_seek = CallItemIdSeekStatus::Reported;
+                    ctx.push(
+                        "LEFT JOIN on `items` scanned without a `call_item_id` index seek; match with `json_extract(o.semantic, '$.value.call_item_id') = +c.item_id`"
+                            .to_owned(),
+                    );
+                } else {
+                    ctx.push("LEFT JOIN performs a full scan of `items`".to_owned());
+                }
+            } else if is_index_scan {
+                ctx.push(format!("full index scan of `{relation}`"));
+            } else {
+                ctx.push(format!("full scan of `{relation}`"));
+            }
+        }
+        Some(PlanTarget::AmbiguousPublicRelation) => {
+            if is_index_scan {
+                ctx.push("full index scan of a public relation".to_owned());
+            } else {
+                ctx.push("full scan of a public relation".to_owned());
+            }
+        }
+        Some(PlanTarget::Cte(name)) => {
+            ctx.push(format!("full scan of CTE `{name}`"));
+        }
+        Some(PlanTarget::Subquery) => {
+            ctx.push("full scan of subquery".to_owned());
+        }
+        None => {}
+    }
+}
+
+fn summarize_automatic_index_row(rest: &str, ctx: &mut PlanSummaryContext<'_>) {
+    if !rest.contains("USING AUTOMATIC ") {
+        return;
+    }
+    let target_token = rest.split_whitespace().next().unwrap_or_default();
+    let is_left_join = rest.contains("LEFT-JOIN");
+    match translate_plan_target(
+        target_token,
+        &ctx.sql_identifiers,
+        &ctx.cte_names,
+        &ctx.view_internal_subqueries,
+    ) {
+        Some(PlanTarget::PublicRelation("items"))
+            if is_left_join && ctx.call_item_id_seek == CallItemIdSeekStatus::MissingSeek =>
+        {
+            ctx.call_item_id_seek = CallItemIdSeekStatus::Reported;
+            ctx.push(
+                "LEFT JOIN on `items` built a transient index instead of a `call_item_id` index seek; match with `json_extract(o.semantic, '$.value.call_item_id') = +c.item_id`"
+                    .to_owned(),
+            );
+        }
+        Some(PlanTarget::PublicRelation(relation)) => {
+            ctx.push(format!(
+                "builds a transient automatic index on `{relation}` at query time"
+            ));
+        }
+        Some(PlanTarget::AmbiguousPublicRelation) => {
+            ctx.push(
+                "builds a transient automatic index on a public relation at query time".to_owned(),
+            );
+        }
+        _ => {
+            ctx.push("builds a transient automatic index at query time".to_owned());
+        }
+    }
+}
+
+fn append_sql_plan_hints(sql: &str, ctx: &mut PlanSummaryContext<'_>) {
+    if ctx.call_item_id_seek == CallItemIdSeekStatus::MissingSeek && sql_has_left_join(sql) {
+        ctx.call_item_id_seek = CallItemIdSeekStatus::Reported;
+        ctx.push(
+            "LEFT JOIN referencing `call_item_id` did not use a `call_item_id` index seek; match with `json_extract(o.semantic, '$.value.call_item_id') = +c.item_id`"
+                .to_owned(),
+        );
+    }
+
+    if ctx.scanned_items || ctx.sql_identifiers.contains("items") {
+        if sql_uses_json_arrow_operator(sql) {
+            ctx.push(
+                "SQL uses `->`/`->>` JSON operators, which do not match `items` expression indexes; use canonical `json_extract(semantic, '$.role')` spelling"
+                    .to_owned(),
+            );
+        }
+        if sql_uses_quoted_json_path(sql) {
+            ctx.push(
+                "SQL uses quoted JSON path syntax (such as `'$.\"role\"'`), which does not match `items` expression indexes; use unquoted paths like `json_extract(semantic, '$.role')`"
+                    .to_owned(),
+            );
+        }
+    }
+}
+
+fn is_private_storage_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "domain_items"
+            | "domain_sessions"
+            | "domain_loops"
+            | "trace_sources"
+            | "trace_records"
+            | "content_blobs"
+            | "item_records"
+            | "session_sources"
+            | "session_parents"
+            | "indexing_policy"
+    ) || lower.starts_with("sqlite_")
+}
+
+fn translate_plan_target<'a>(
+    token: &'a str,
+    sql_identifiers: &BTreeSet<String>,
+    cte_names: &BTreeSet<&'a str>,
+    view_internal_subqueries: &BTreeSet<&'a str>,
+) -> Option<PlanTarget<'a>> {
+    if view_internal_subqueries.contains(token) {
+        return None;
+    }
+    if is_synthetic_subquery_name(token) {
+        return Some(PlanTarget::Subquery);
+    }
+    if let Some(&cte) = cte_names.get(token) {
+        return Some(PlanTarget::Cte(cte));
+    }
+    match token.to_ascii_lowercase().as_str() {
+        "domain_items" | "item_records" | "items" => Some(PlanTarget::PublicRelation("items")),
+        "domain_sessions" | "session_sources" | "session_parents" | "sessions" => {
+            Some(PlanTarget::PublicRelation("sessions"))
+        }
+        "domain_loops" | "loops" => Some(PlanTarget::PublicRelation("loops")),
+        "trace_sources" | "sources" => Some(PlanTarget::PublicRelation("sources")),
+        "trace_records" | "records" => Some(PlanTarget::PublicRelation("records")),
+        "content_blobs" | "blobs" => Some(PlanTarget::PublicRelation("blobs")),
+        "item_search" => Some(PlanTarget::PublicRelation("item_search")),
+        "session_metadata" => Some(PlanTarget::PublicRelation("session_metadata")),
+        // View aliases declared in `src/storage/public_schema.rs`.
+        "i" if sql_identifiers.contains("items") => Some(PlanTarget::PublicRelation("items")),
+        "b" if sql_identifiers.contains("blobs") => Some(PlanTarget::PublicRelation("blobs")),
+        "r" if sql_identifiers.contains("records") => Some(PlanTarget::PublicRelation("records")),
+        "l" if sql_identifiers.contains("loops") => Some(PlanTarget::PublicRelation("loops")),
+        "s" if sql_identifiers.contains("sessions") && !sql_identifiers.contains("sources") => {
+            Some(PlanTarget::PublicRelation("sessions"))
+        }
+        "s" if sql_identifiers.contains("sources") && !sql_identifiers.contains("sessions") => {
+            Some(PlanTarget::PublicRelation("sources"))
+        }
+        "s" if sql_identifiers.contains("sessions") && sql_identifiers.contains("sources") => {
+            Some(PlanTarget::AmbiguousPublicRelation)
+        }
+        _ => None,
+    }
+}
+
+fn sql_has_left_join(sql: &str) -> bool {
+    let identifiers = collect_sql_identifiers(sql);
+    identifiers.contains("left") && identifiers.contains("join")
+}
+
+/// Detects `->` or `->>` operators outside SQL string literals and comments.
+fn sql_uses_json_arrow_operator(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'>' => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Detects quoted JSON path literals (for example `'$."role"'` or `'$.value."tool_name"'`).
+fn sql_uses_quoted_json_path(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                let start = i + 1;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                            i += 2;
+                            continue;
+                        }
+                        let literal = &sql[start..i];
+                        if literal.starts_with("$.") && literal.contains(".\"") {
+                            return true;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 fn is_query_interrupted(error: &anyhow::Error) -> bool {
@@ -1019,7 +1589,169 @@ mod tests {
         .expect_err("interrupt long query");
         let message = format!("{timeout:#}");
         assert!(message.contains("0-second timeout"), "{message}");
+        assert!(message.contains("runtime"), "{message}");
+        assert!(message.contains("session_id"), "{message}");
+        assert!(message.contains("semantic.role"), "{message}");
+        assert!(message.contains("occurred_at"), "{message}");
         assert!(message.contains("COUNT or GROUP BY"), "{message}");
+        assert!(!message.contains("project"), "{message}");
+        assert!(!message.contains("actor"), "{message}");
+        assert!(message.contains("Query plan diagnostics:"), "{message}");
+        assert!(message.contains("counter"), "{message}");
+        assert_no_private_storage_names(&message);
+    }
+
+    fn assert_no_private_storage_names(message: &str) {
+        for forbidden in [
+            "domain_items",
+            "domain_sessions",
+            "domain_loops",
+            "trace_sources",
+            "trace_records",
+            "content_blobs",
+            "sqlite_autoindex_",
+            "items_call_item_id",
+            "items_role",
+            "SCAN i",
+        ] {
+            assert!(
+                !message.contains(forbidden),
+                "timeout diagnostic leaked private name {forbidden:?}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn timeout_diagnostic_translates_plan_to_public_findings_without_leaking_storage_names() {
+        let directory = tempdir().expect("temp directory");
+        let database = directory.path().join("index.sqlite");
+        let store = Store::open(&database).expect("open store");
+        insert_search_fixture(&store);
+
+        let mut params = std::collections::BTreeMap::new();
+        params.insert(
+            "role".to_owned(),
+            super::SqlParamValue::Text("human.request".to_owned()),
+        );
+        let timeout = super::query_sql_with_params(
+            &store,
+            "WITH RECURSIVE
+                 spin(n) AS (
+                     VALUES(1)
+                     UNION ALL
+                     SELECT n + 1 FROM spin WHERE n < 1000000
+                 ),
+                 recent AS MATERIALIZED (
+                     SELECT item_id, semantic FROM items
+                 )
+             SELECT COUNT(*) AS n
+               FROM recent r1
+               JOIN spin s
+              WHERE json_extract(r1.semantic, '$.role') = :role",
+            &params,
+            QueryBudget {
+                timeout: Duration::ZERO,
+                ..TEST_BUDGET
+            },
+        )
+        .expect_err("interrupt materialized CTE query");
+        let message = format!("{timeout:#}");
+        assert!(message.contains("Query plan diagnostics:"), "{message}");
+        assert!(message.contains("materializes CTE `recent`"), "{message}");
+        assert!(message.contains("full scan of `items`"), "{message}");
+        assert!(!message.contains("project"), "{message}");
+        assert!(!message.contains("actor"), "{message}");
+        assert_no_private_storage_names(&message);
+
+        // Verify expression-index cliff and LEFT JOIN call_item_id hints on translated plans.
+        let unindexed_join_sql = "SELECT c.item_id
+             FROM items c
+             LEFT JOIN items o
+               ON json_extract(o.semantic, '$.\"role\"') = 'tool.output'
+              AND json_extract(o.semantic, '$.value.call_item_id') = c.item_id
+            WHERE c.semantic->>'$.role' = 'agent.tool_call'
+            ORDER BY c.loop_position DESC";
+        let join_rows = super::explain_query_plan_rows(
+            &store,
+            unindexed_join_sql,
+            &std::collections::BTreeMap::new(),
+        )
+        .expect("explain unindexed join");
+        let join_findings =
+            super::summarize_timeout_plan(unindexed_join_sql, &join_rows).join("\n");
+        assert!(
+            join_findings.contains("full scan of `items`"),
+            "{join_findings}"
+        );
+        assert!(join_findings.contains("= +c.item_id"), "{join_findings}");
+        assert!(join_findings.contains("`->`/`->>`"), "{join_findings}");
+        assert!(
+            join_findings.contains("quoted JSON path"),
+            "{join_findings}"
+        );
+        assert!(
+            join_findings.contains("temporary B-tree"),
+            "{join_findings}"
+        );
+        assert_no_private_storage_names(&join_findings);
+
+        // Selecting view-derived columns (`items.record_ids`, `sessions.source_ids`)
+        // expands to internal correlated scalar subqueries (`(subquery-N)` over
+        // `item_records`/`session_sources`); those must never appear as caller CTEs
+        // or `(subquery-N)` findings, and ambiguous `s` aliases must never emit
+        // non-relation labels like `sessions/sources`.
+        let view_columns_sql = "SELECT i.item_id, i.record_ids, s.source_ids, s.name, src.locator
+             FROM items i
+             JOIN sessions s ON s.session_id = i.session_id
+             JOIN sources src ON src.source_id = json_extract(s.source_ids, '$[0]')
+            ORDER BY length(i.semantic) DESC
+            LIMIT 5";
+        let view_rows = super::explain_query_plan_rows(
+            &store,
+            view_columns_sql,
+            &std::collections::BTreeMap::new(),
+        )
+        .expect("explain view columns query");
+        let view_findings = super::summarize_timeout_plan(view_columns_sql, &view_rows).join("\n");
+        assert!(
+            !view_findings.contains("subquery-"),
+            "view-internal correlated subquery leaked into findings: {view_findings}"
+        );
+        assert!(
+            !view_findings.contains("CTE"),
+            "view-internal subquery mislabeled as CTE: {view_findings}"
+        );
+        assert!(
+            !view_findings.contains("sessions/sources"),
+            "ambiguous alias emitted fake relation label: {view_findings}"
+        );
+        assert_no_private_storage_names(&view_findings);
+    }
+
+    #[test]
+    fn exposes_regex_functions_on_read_write_and_read_only_connections() {
+        let directory = tempdir().expect("temp directory");
+        let database = directory.path().join("index.sqlite");
+        let store = Store::open(&database).expect("open store");
+        insert_search_fixture(&store);
+        drop(store);
+
+        let reader = Store::open_read_only(&database).expect("open read-only store");
+        let report = query_sql(
+            &reader,
+            "SELECT i.item_id,
+                    regexp_extract(b.text, '([A-Z][a-z]+)([A-Z][a-z]+)', 2) AS second_word,
+                    regexp_extract_all(b.text, '[A-Z][a-z]+') AS title_words
+               FROM items i
+               JOIN blobs b ON b.blob_id = json_extract(i.semantic, '$.value.text.blob_id')
+              WHERE b.text REGEXP 'Agent[A-Z][a-z]+'",
+            TEST_BUDGET,
+        )
+        .expect("query regex functions read-only");
+        assert_eq!(report.returned, 1);
+        assert_eq!(report.rows[0]["item_id"], 1);
+        assert_eq!(report.rows[0]["second_word"], "Friendly");
+        assert_eq!(report.rows[0]["title_words"], r#"["Agent","Friendly"]"#);
     }
 
     #[test]

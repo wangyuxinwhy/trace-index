@@ -1450,3 +1450,137 @@ fn query_templates_and_parameterized_query_run_work_end_to_end() {
             .any(|issue| issue["code"] == "invalid_query_template")
     );
 }
+
+#[test]
+fn query_run_supports_regex_scalar_functions_and_json_each_composition() {
+    let directory = tempdir().expect("temporary directory");
+    let (database, _, _) = index_fixture(
+        directory.path(),
+        "investigate issue #104 and #208 in src/storage/regex.rs:42",
+    );
+
+    let report = compact_json(&run(&[
+        "--db",
+        path_text(&database),
+        "query",
+        "run",
+        "SELECT
+             b.text REGEXP 'issue #[0-9]+' AS op_match,
+             'issue #[0-9]+' REGEXP b.text AS op_reversed,
+             regexp('src/[a-z_/]+\\.rs:[0-9]+', b.text) AS fn_match,
+             regexp_extract(b.text, '(src/[a-z_/]+\\.rs):([0-9]+)') AS full_loc,
+             regexp_extract(b.text, '(src/[a-z_/]+\\.rs):([0-9]+)', 1) AS file_path,
+             regexp_extract(b.text, '(src/[a-z_/]+\\.rs):([0-9]+)', 2) AS line_no,
+             regexp_extract(b.text, 'nonexistent') AS no_match,
+             regexp_extract(NULL, '[0-9]+') AS null_input,
+             regexp_extract_all(b.text, '#([0-9]+)', 1) AS issue_ids,
+             regexp_extract_all(b.text, 'nonexistent') AS empty_all,
+             regexp_extract_all(NULL, '#([0-9]+)') AS null_all
+         FROM items i
+         JOIN blobs b ON b.blob_id = json_extract(i.semantic, '$.value.text.blob_id')
+         WHERE json_extract(i.semantic, '$.role') = 'human.request'",
+    ]));
+    assert_eq!(report["data"]["returned"], 1);
+    let row = &report["data"]["rows"][0];
+    assert_eq!(row["op_match"], 1);
+    assert_eq!(row["op_reversed"], 0);
+    assert_eq!(row["fn_match"], 1);
+    assert_eq!(row["full_loc"], "src/storage/regex.rs:42");
+    assert_eq!(row["file_path"], "src/storage/regex.rs");
+    assert_eq!(row["line_no"], "42");
+    assert!(row["no_match"].is_null());
+    assert!(row["null_input"].is_null());
+    assert_eq!(row["issue_ids"], r#"["104","208"]"#);
+    assert_eq!(row["empty_all"], "[]");
+    assert!(row["null_all"].is_null());
+
+    // Compose regexp_extract_all() directly with SQLite json_each().
+    let expanded = compact_json(&run(&[
+        "--db",
+        path_text(&database),
+        "query",
+        "run",
+        "SELECT j.value AS issue_id
+           FROM items i
+           JOIN blobs b ON b.blob_id = json_extract(i.semantic, '$.value.text.blob_id')
+           JOIN json_each(regexp_extract_all(b.text, '#([0-9]+)', 1)) j
+          WHERE json_extract(i.semantic, '$.role') = 'human.request'
+          ORDER BY j.key",
+    ]));
+    assert_eq!(expanded["data"]["returned"], 2);
+    assert_eq!(expanded["data"]["rows"][0]["issue_id"], "104");
+    assert_eq!(expanded["data"]["rows"][1]["issue_id"], "208");
+
+    // Invalid regex and out-of-range capture group fail cleanly with clear diagnostics.
+    let invalid = run(&[
+        "--db",
+        path_text(&database),
+        "query",
+        "run",
+        "SELECT 'abc' REGEXP '[unclosed'",
+    ]);
+    assert!(!invalid.status.success());
+    let invalid_stderr = String::from_utf8_lossy(&invalid.stderr);
+    assert!(
+        invalid_stderr.contains("invalid regular expression"),
+        "stderr: {invalid_stderr}"
+    );
+
+    let oob = run(&[
+        "--db",
+        path_text(&database),
+        "query",
+        "run",
+        "SELECT regexp_extract('abc', '(a)', 3)",
+    ]);
+    assert!(!oob.status.success());
+    let oob_stderr = String::from_utf8_lossy(&oob.stderr);
+    assert!(oob_stderr.contains("out of range"), "stderr: {oob_stderr}");
+
+    // Offline `schema capabilities` advertises the compiled `sql-regex` capability.
+    let caps = compact_json(&run(&["schema", "capabilities"]));
+    let features = caps["data"]["capabilities"]["features"]
+        .as_array()
+        .expect("features array");
+    assert!(
+        features.iter().any(|feature| feature == "sql-regex"),
+        "expected sql-regex in capabilities: {features:?}"
+    );
+}
+
+#[test]
+fn query_run_timeout_diagnostic_includes_public_plan_diagnostics_and_schema_terms() {
+    let directory = tempdir().expect("temporary directory");
+    let (database, _, _) = index_fixture(directory.path(), "timeout diagnostic probe");
+
+    let output = run(&[
+        "--db",
+        path_text(&database),
+        "query",
+        "run",
+        "--timeout-seconds",
+        "1",
+        "WITH RECURSIVE spin(n) AS (
+             VALUES(1)
+             UNION ALL
+             SELECT n + 1 FROM spin
+         )
+         SELECT SUM(n) FROM spin",
+    ]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("1-second timeout"), "stderr: {stderr}");
+    assert!(stderr.contains("runtime"), "stderr: {stderr}");
+    assert!(stderr.contains("session_id"), "stderr: {stderr}");
+    assert!(stderr.contains("semantic.role"), "stderr: {stderr}");
+    assert!(stderr.contains("occurred_at"), "stderr: {stderr}");
+    assert!(
+        stderr.contains("Query plan diagnostics:"),
+        "stderr: {stderr}"
+    );
+    assert!(stderr.contains("spin"), "stderr: {stderr}");
+    assert!(!stderr.contains("project"), "stderr: {stderr}");
+    assert!(!stderr.contains("actor"), "stderr: {stderr}");
+    assert!(!stderr.contains("domain_items"), "stderr: {stderr}");
+    assert!(!stderr.contains("sqlite_autoindex_"), "stderr: {stderr}");
+}

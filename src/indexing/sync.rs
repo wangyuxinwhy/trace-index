@@ -103,12 +103,16 @@ pub fn execute_observed(
     match sync_paths_observed(store, &paths, options, &mut telemetry, progress) {
         Ok(mut report) => {
             restore_secondary_indexes(store, bulk_load, &mut telemetry, progress)?;
-            if !store.is_empty()?
-                && (bulk_load || report.indexed_files > 0 || !store.has_query_planner_stats()?)
-            {
-                let started = Instant::now();
-                store.optimize_query_planner()?;
-                telemetry.record_duration(IndexPhase::BuildIndexes, started.elapsed());
+            if !store.is_empty()? {
+                if bulk_load || !store.has_query_planner_stats()? {
+                    let started = Instant::now();
+                    store.analyze_domain_query_planner()?;
+                    telemetry.record_duration(IndexPhase::BuildIndexes, started.elapsed());
+                } else if report.indexed_files > 0 {
+                    let started = Instant::now();
+                    store.optimize_query_planner()?;
+                    telemetry.record_duration(IndexPhase::BuildIndexes, started.elapsed());
+                }
             }
             progress.finish();
             let extra_skipped = converter_skipped.len();

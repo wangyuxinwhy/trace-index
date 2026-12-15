@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::functions::FunctionFlags;
@@ -11,8 +11,10 @@ use serde::Serialize;
 
 use super::blob::decode_blob_text;
 use super::public_schema::{recreate_public_views, validate_public_relations};
+use super::regex::register_regex_functions;
 use super::schema::{
-    CREATE_SCHEMA, CREATE_SECONDARY_INDEXES, DROP_SECONDARY_INDEXES, STORAGE_FORMAT,
+    CREATE_SCHEMA, CREATE_SECONDARY_INDEXES, DROP_SECONDARY_INDEXES, SECONDARY_INDEX_NAMES,
+    STORAGE_FORMAT, secondary_index_needs_upgrade,
 };
 use super::search::make_term_search_query;
 use super::snippet::extract_search_snippet;
@@ -365,15 +367,117 @@ impl Store {
         Ok(exists.is_some())
     }
 
-    /// Runs `SQLite`'s bounded `PRAGMA optimize(0x10002)` to populate missing
-    /// `sqlite_stat1` entries and refresh tables that grew substantially.
+    /// Runs `SQLite`'s bounded `PRAGMA optimize(0x10002)` on steady-state
+    /// incremental syncs to refresh tables that grew substantially with
+    /// sub-millisecond no-op cost when nothing changed.
     pub(crate) fn optimize_query_planner(&mut self) -> Result<()> {
         self.connection
             .execute_batch(&format!(
                 "PRAGMA analysis_limit = {QUERY_PLANNER_ANALYSIS_LIMIT};
-                 PRAGMA optimize(0x10002);"
+                 PRAGMA optimize(0x10002);
+                 PRAGMA analysis_limit = 0;"
             ))
             .context("failed to refresh SQLite query planner statistics")
+    }
+
+    /// Runs an exact `ANALYZE` on `domain_sessions` and `domain_items` after a
+    /// cold build or secondary-index upgrade, followed by bounded
+    /// `PRAGMA optimize(0x10002)` for the remaining tables.
+    ///
+    /// Exact `ANALYZE` prevents `analysis_limit` from underestimating
+    /// low-cardinality `items_role` and `domain_sessions` fan-out so
+    /// multi-runtime joins pick `items_session_role_tool`, while steady-state
+    /// incremental syncs keep using bounded [`Self::optimize_query_planner`].
+    pub(crate) fn analyze_domain_query_planner(&mut self) -> Result<()> {
+        self.connection
+            .execute_batch(&format!(
+                "PRAGMA analysis_limit = 0;
+                 ANALYZE domain_sessions;
+                 ANALYZE domain_items;
+                 PRAGMA analysis_limit = {QUERY_PLANNER_ANALYSIS_LIMIT};
+                 PRAGMA optimize(0x10002);
+                 PRAGMA analysis_limit = 0;"
+            ))
+            .context("failed to analyze domain tables for SQLite query planner")
+    }
+
+    /// Ensures every secondary query index exists with its current covering
+    /// definition on an existing Format 5 database.
+    ///
+    /// Already-current databases return after a read-only `sqlite_schema` check
+    /// without acquiring a write lock. When an index is missing (interrupted
+    /// cold build or newly added index) or carries a narrower pre-upgrade
+    /// definition (such as the older 1-column `items_call_item_id`), the
+    /// upgrade runs atomically under an `IMMEDIATE` transaction, prints a
+    /// stderr progress notice on non-empty databases, and runs exact domain
+    /// `ANALYZE` so `sqlite_stat1` reflects the new indexes immediately.
+    fn ensure_secondary_indexes(&mut self) -> Result<()> {
+        if !secondary_indexes_need_maintenance(&self.connection)? {
+            return Ok(());
+        }
+
+        let non_empty = !self.is_empty()?;
+        let started = Instant::now();
+        let mut announced = false;
+        let mut changed = false;
+        {
+            let transaction = self
+                .connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .context("failed to start secondary index maintenance transaction")?;
+            let existing = existing_secondary_indexes(&transaction)?;
+            let mut needs_create = false;
+            for &name in SECONDARY_INDEX_NAMES {
+                match existing.get(name) {
+                    None => {
+                        needs_create = true;
+                    }
+                    Some(sql) if secondary_index_needs_upgrade(name, sql) => {
+                        if non_empty && !announced {
+                            eprintln!(
+                                "trace-index: upgrading query indexes on {} (one-time in-place maintenance)...",
+                                self.path.display()
+                            );
+                            announced = true;
+                        }
+                        transaction
+                            .execute_batch(&format!("DROP INDEX IF EXISTS \"{name}\";"))
+                            .with_context(|| {
+                                format!("failed to drop outdated secondary index {name}")
+                            })?;
+                        needs_create = true;
+                    }
+                    Some(_) => {}
+                }
+            }
+            if needs_create {
+                if non_empty && !announced {
+                    eprintln!(
+                        "trace-index: upgrading query indexes on {} (one-time in-place maintenance)...",
+                        self.path.display()
+                    );
+                    announced = true;
+                }
+                transaction
+                    .execute_batch(CREATE_SECONDARY_INDEXES)
+                    .context("failed to repair or upgrade secondary indexes")?;
+                changed = true;
+            }
+            transaction
+                .commit()
+                .context("failed to commit secondary index maintenance")?;
+        }
+
+        if changed && non_empty {
+            self.analyze_domain_query_planner()?;
+            if announced {
+                eprintln!(
+                    "trace-index: query indexes ready ({:.1}s)",
+                    started.elapsed().as_secs_f64()
+                );
+            }
+        }
+        Ok(())
     }
 
     fn initialize_schema(&mut self) -> Result<()> {
@@ -394,11 +498,10 @@ impl Store {
             self.ensure_adapter_revision_column()?;
             self.ensure_projection_revision_column()?;
             super::runtime_constraints::ensure_current_runtimes(&mut self.connection)?;
-            // A cold build defers query-only indexes. If the process is killed,
-            // the next write-mode open restores them before synchronization.
-            // Every statement is idempotent and no correctness constraint is
-            // part of the deferred set.
-            self.create_secondary_indexes()?;
+            // A cold build defers query-only indexes, and Format 5 upgrades may
+            // add or widen covering query indexes in place. Already-current
+            // databases take a lock-free read-only fast path.
+            self.ensure_secondary_indexes()?;
             self.connect_public_virtual_tables(validated_version)?;
             return Ok(());
         }
@@ -513,6 +616,32 @@ impl Store {
     }
 }
 
+fn existing_secondary_indexes(connection: &Connection) -> Result<HashMap<String, String>> {
+    let mut statement = connection
+        .prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'index' AND sql IS NOT NULL")
+        .context("failed to inspect secondary indexes")?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .context("failed to query secondary indexes")?;
+    let mut indexes = HashMap::new();
+    for row in rows {
+        let (name, sql) = row.context("failed to read secondary index declaration")?;
+        indexes.insert(name, sql);
+    }
+    Ok(indexes)
+}
+
+fn secondary_indexes_need_maintenance(connection: &Connection) -> Result<bool> {
+    let existing = existing_secondary_indexes(connection)?;
+    Ok(SECONDARY_INDEX_NAMES.iter().any(|&name| {
+        existing
+            .get(name)
+            .is_none_or(|sql| secondary_index_needs_upgrade(name, sql))
+    }))
+}
+
 pub(super) fn register_query_functions(connection: &Connection, storage_format: u32) -> Result<()> {
     let flags = FunctionFlags::SQLITE_UTF8
         | FunctionFlags::SQLITE_DETERMINISTIC
@@ -595,7 +724,8 @@ pub(super) fn register_query_functions(connection: &Connection, storage_format: 
             }
         })
         .context("failed to register blob_text SQL function")?;
-    register_search_snippet_functions(connection, flags)
+    register_search_snippet_functions(connection, flags)?;
+    register_regex_functions(connection, flags)
 }
 
 fn register_search_snippet_functions(connection: &Connection, flags: FunctionFlags) -> Result<()> {
@@ -1348,5 +1478,274 @@ mod tests {
                 "expected WAL -shm hint in error: {rendered}"
             );
         }
+    }
+
+    fn seed_multi_runtime_upgrade_fixture(store: &mut Store) {
+        let tx = store.connection_mut().transaction().expect("seed tx");
+        tx.execute_batch(
+            "INSERT INTO trace_sources(id, path, adapter, file_size, modified_ns, indexed_bytes, indexed_lines, indexed_fingerprint, status)
+             VALUES
+                 (1, '/tmp/codex.jsonl', 'codex', 100, 1, 100, 1, 'h1', 'complete'),
+                 (2, '/tmp/pi.jsonl', 'pi', 100, 1, 100, 1, 'h2', 'complete');",
+        )
+        .expect("seed sources");
+        for session_id in 1_i64..=20 {
+            let runtime = if session_id <= 18 { "codex" } else { "pi" };
+            tx.execute(
+                "INSERT INTO domain_sessions(id, runtime, native_id) VALUES (?1, ?2, ?3)",
+                rusqlite::params![session_id, runtime, format!("sess-{session_id}")],
+            )
+            .expect("seed session");
+        }
+        let mut item_id = 1_i64;
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO domain_items(id, session_id, source_id, occurred_at, semantic)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .expect("prepare item seed");
+        for session_id in 1_i64..=18 {
+            for idx in 0_i64..35 {
+                let call_id = item_id;
+                item_id += 1;
+                stmt.execute(rusqlite::params![
+                    call_id,
+                    session_id,
+                    1_i64,
+                    1_000 + call_id,
+                    "{\"role\":\"agent.tool_call.shell\",\"value\":{\"tool_name\":\"exec_command\"},\"evidence_strength\":\"structural\"}",
+                ])
+                .expect("insert codex call");
+                let out_id = item_id;
+                item_id += 1;
+                let failed = idx % 5 == 0;
+                stmt.execute(rusqlite::params![
+                    out_id,
+                    session_id,
+                    1_i64,
+                    1_000 + out_id,
+                    format!(
+                        "{{\"role\":\"tool.output\",\"value\":{{\"call_item_id\":{call_id},\"exit_code\":{},\"failed\":{failed}}},\"evidence_strength\":\"structural\"}}",
+                        i32::from(failed),
+                    ),
+                ])
+                .expect("insert codex output");
+            }
+        }
+        for session_id in 19_i64..=20 {
+            for idx in 0_i64..5 {
+                let call_id = item_id;
+                item_id += 1;
+                stmt.execute(rusqlite::params![
+                    call_id,
+                    session_id,
+                    2_i64,
+                    2_000 + call_id,
+                    if idx < 3 {
+                        "{\"role\":\"agent.tool_call.shell\",\"value\":{\"tool_name\":\"bash\"},\"evidence_strength\":\"structural\"}"
+                    } else {
+                        "{\"role\":\"agent.tool_call\",\"value\":{\"tool_name\":\"read\"},\"evidence_strength\":\"structural\"}"
+                    },
+                ])
+                .expect("insert pi call");
+                let out_id = item_id;
+                item_id += 1;
+                let failed = idx == 0;
+                stmt.execute(rusqlite::params![
+                    out_id,
+                    session_id,
+                    2_i64,
+                    2_000 + out_id,
+                    format!(
+                        "{{\"role\":\"tool.output\",\"value\":{{\"call_item_id\":{call_id},\"exit_code\":{},\"failed\":{failed}}},\"evidence_strength\":\"structural\"}}",
+                        i32::from(failed),
+                    ),
+                ])
+                .expect("insert pi output");
+            }
+        }
+        drop(stmt);
+        tx.commit().expect("commit seed");
+    }
+
+    fn assert_upgraded_pi_aggregation(reader: &Store) {
+        let sql = "SELECT s.runtime,
+                          json_extract(c.semantic, '$.role') AS call_role,
+                          json_extract(c.semantic, '$.value.tool_name') AS tool_name,
+                          COUNT(*) AS calls,
+                          COUNT(DISTINCT c.session_id) AS sessions,
+                          SUM(CASE WHEN json_extract(o.semantic, '$.value.failed') = 1
+                                     OR json_extract(o.semantic, '$.value.exit_code') <> 0
+                                   THEN 1 ELSE 0 END) AS failed_calls
+                     FROM sessions s
+                     JOIN items c ON c.session_id = s.session_id
+                     LEFT JOIN items o
+                       ON json_extract(o.semantic, '$.role') = 'tool.output'
+                      AND json_extract(o.semantic, '$.value.call_item_id') = +c.item_id
+                    WHERE s.runtime = 'pi'
+                      AND json_extract(c.semantic, '$.role') IN ('agent.tool_call', 'agent.tool_call.shell')
+                    GROUP BY s.runtime, call_role, tool_name
+                    ORDER BY calls DESC, tool_name ASC";
+        let plan: Vec<String> = reader
+            .connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("prepare explain")
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("query explain")
+            .collect::<std::result::Result<_, _>>()
+            .expect("collect explain");
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("SEARCH") && step.contains("items_session_role_tool")),
+            "expected items_session_role_tool after in-place upgrade, got: {plan:?}"
+        );
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("SEARCH") && step.contains("items_call_item_id")),
+            "expected items_call_item_id after in-place upgrade, got: {plan:?}"
+        );
+
+        let rows: Vec<(String, String, String, i64, i64, i64)> = reader
+            .connection()
+            .prepare(sql)
+            .expect("prepare agg")
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .expect("query agg")
+            .collect::<std::result::Result<_, _>>()
+            .expect("collect agg");
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "pi".to_owned(),
+                    "agent.tool_call.shell".to_owned(),
+                    "bash".to_owned(),
+                    6,
+                    2,
+                    2
+                ),
+                (
+                    "pi".to_owned(),
+                    "agent.tool_call".to_owned(),
+                    "read".to_owned(),
+                    4,
+                    2,
+                    0
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn write_open_upgrades_secondary_indexes_and_refreshes_stats_in_place() {
+        let dir = tempdir().expect("tempdir");
+        let database = dir.path().join("upgrade.sqlite");
+        let mut store = Store::open(&database).expect("create Format 5 index");
+        seed_multi_runtime_upgrade_fixture(&mut store);
+        drop(store);
+
+        // Simulate a pre-upgrade Format 5 database: missing items_session_role_tool,
+        // old 1-column items_call_item_id, and analysis_limit=400 capped stats.
+        {
+            let raw = Connection::open(&database).expect("open raw db");
+            raw.execute_batch(
+                "DROP INDEX items_session_role_tool;
+                 DROP INDEX items_call_item_id;
+                 CREATE INDEX items_call_item_id
+                     ON domain_items(json_extract(semantic, '$.value.call_item_id'))
+                     WHERE json_extract(semantic, '$.value.call_item_id') IS NOT NULL;
+                 PRAGMA analysis_limit = 400;
+                 ANALYZE;",
+            )
+            .expect("downgrade indexes to pre-upgrade Format 5 shape");
+            assert!(
+                super::secondary_indexes_need_maintenance(&raw).expect("detect needed maintenance")
+            );
+        }
+
+        let upgraded = Store::open(&database).expect("upgrade Format 5 indexes in place");
+        assert!(
+            !super::secondary_indexes_need_maintenance(upgraded.connection())
+                .expect("verify maintenance complete")
+        );
+
+        let session_role_tool_sql: String = upgraded
+            .connection()
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = 'items_session_role_tool'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("items_session_role_tool created");
+        assert!(session_role_tool_sql.contains("'$.value.tool_name'"));
+
+        let call_item_id_sql: String = upgraded
+            .connection()
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = 'items_call_item_id'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("items_call_item_id upgraded");
+        assert!(call_item_id_sql.contains("'$.role'"), "{call_item_id_sql}");
+        assert!(
+            call_item_id_sql.contains("'$.value.failed'"),
+            "{call_item_id_sql}"
+        );
+        assert!(
+            call_item_id_sql.contains("'$.value.exit_code'"),
+            "{call_item_id_sql}"
+        );
+
+        let items_role_stat: String = upgraded
+            .connection()
+            .query_row(
+                "SELECT stat FROM sqlite_stat1 WHERE tbl = 'domain_items' AND idx = 'items_role'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read items_role stat1");
+        let avg_per_role: u64 = items_role_stat
+            .split_whitespace()
+            .nth(1)
+            .and_then(|part| part.parse().ok())
+            .expect("parse items_role avg_per_key");
+        // Fixture has 1280 items across 3 roles (~427/role), exceeding the 401
+        // cap that analysis_limit=400 would otherwise record.
+        assert!(
+            avg_per_role > u64::from(super::QUERY_PLANNER_ANALYSIS_LIMIT) + 1,
+            "expected exact items_role stat1 after upgrade, got: {items_role_stat}"
+        );
+        let new_idx_stats: i64 = upgraded
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_stat1
+                  WHERE tbl = 'domain_items'
+                    AND idx IN ('items_session_role_tool', 'items_call_item_id')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count upgraded index stat1 rows");
+        assert_eq!(new_idx_stats, 2);
+        drop(upgraded);
+
+        let reopened = Store::open(&database).expect("reopen upgraded db");
+        assert!(
+            !super::secondary_indexes_need_maintenance(reopened.connection())
+                .expect("steady-state fast path")
+        );
+        drop(reopened);
+
+        let reader = Store::open_read_only(&database).expect("open upgraded db read-only");
+        assert_upgraded_pi_aggregation(&reader);
     }
 }
