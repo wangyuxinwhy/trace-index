@@ -5,10 +5,10 @@ description: Explore public relations with selective, bounded, read-only SQL.
 
 # Query Indexed Facts
 
-Trace Index publishes five domain objects, two text-access relations, and caller-owned Session metadata:
+Trace Index publishes five domain objects, three text-access relations, and caller-owned Session metadata:
 
 ```text
-sources  records  sessions  loops  items  blobs  item_search  session_metadata
+sources  records  sessions  loops  items  blobs  item_search  tool_call_search  session_metadata
 ```
 
 Start by discovering the current binary's templates and SQL contract:
@@ -42,12 +42,13 @@ You can also add reusable custom `.sql` templates under `<config_dir>/templates/
 
 Key built-in template defaults:
 - `recent-sessions` sorts by latest item activity (`last_occurred_at`, falling back to `created_at`), and `since` / `until` filter item activity (`items.occurred_at`) so long-lived sessions and runtimes without `created_at` remain discoverable.
-- `search-tool-outputs` searches or inspects `tool.output` items (which are intentionally excluded from `item_search` FTS) paired with their calling tool metadata (`call_item_id`, `tool_name`, `command_or_args`, `exit_code`, `failed`, `runtime_truncated`) and match-centered previews.
+- `search-tool-calls` (Format 6+) searches or lists `agent.tool_call` and `agent.tool_call.shell` calls paired with `tool.output` status in recency order; when `query` is supplied, it uses `tool_call_search(search_query(...))` candidate lookup plus case-insensitive exact substring verification and match-centered `input_preview` over bounded tool arguments/commands (`query` does not search `tool_name`; use `tool_name` to filter by tool name).
+- `search-tool-outputs` searches or inspects `tool.output` items (which are intentionally excluded from `item_search` and `tool_call_search` FTS) paired with their calling tool metadata (`call_item_id`, `tool_name`, `command_or_args`, `exit_code`, `failed`, `runtime_truncated`) and match-centered previews.
 - `session-loops` maps a session's loops in canonical order with UTC start timestamp, item/tool/failure counts, outcome, model, and bounded `human.request` / `agent.final_answer` previews before expanding full transcripts (omits session-level items without a `loop_id`).
 - `session-transcript` defaults to the conversation spine (excluding `runtime.*`, `agent.reasoning`, tools, and provenance columns unless enabled via `include_runtime`, `include_reasoning`, `include_tools`, `include_provenance`, or explicit `roles`) and supports `since` / `until` time-window filtering.
 - `read-items` reads bounded or offset-paged verbatim text (`offset`, `max_chars`) and full metadata (`full_bytes`, `published_bytes`, `text_chars`, `returned_chars`) for specific verified `item_ids` without dumping surrounding transcript ranges.
 - `tool-usage` aggregates `agent.tool_call` and `agent.tool_call.shell` invocations by `(runtime, call_role, tool_name)` with call counts, session counts, optional `calls_with_output`, `outcomes_reported`, and `failed_calls` (`include_failures`, default `true`), and latest UTC activity.
-- `search-items`, `search-tool-outputs`, `session-transcript`, `item-context`, and `read-items` accept `-p include_provenance=true` when physical `record_ids` (and session/directory metadata on `session-transcript`, `item-context`, and `read-items`) are needed. When `-p session` is passed to `search-items` or `search-tool-outputs`, repeated `runtime`/`native_id` columns are omitted because the target session is already fixed.
+- `search-items`, `search-tool-calls`, `search-tool-outputs`, `session-transcript`, `item-context`, and `read-items` accept `-p include_provenance=true` when physical `record_ids` (and session/directory metadata on `session-transcript`, `item-context`, and `read-items`) are needed. When `-p session` is passed to `search-items`, `search-tool-calls`, or `search-tool-outputs`, repeated `runtime`/`native_id` columns are omitted because the target session is already fixed.
 
 ## Run custom parameterized SQL
 
@@ -256,7 +257,46 @@ Keep the instant in machine-facing output and convert only when a person reads t
 
 There is no derived tool-call View. Calls and outputs remain separate Items so the timeline stays truthful. A Tool Output points back to its call through `semantic.value.call_item_id` when the Runtime supplied enough evidence to resolve it.
 
-Tool names and shell classification differ across Runtimes, and a Runtime's tools can span both `agent.tool_call` and `agent.tool_call.shell`. Before filtering by a specific `tool_name`, inspect the actual `(runtime, call_role, tool_name)` distribution across both roles—for example with `trace-index query template run tool-usage --format tsv`.
+Tool names and shell classification differ across Runtimes, and a Runtime's tools can span both `agent.tool_call` and `agent.tool_call.shell`. When auditing tool activity across a corpus, narrow in three steps instead of scanning raw `items.semantic` text:
+
+1. Inspect the actual `(runtime, call_role, tool_name)` distribution and outcome coverage with `trace-index query template run tool-usage --format tsv`.
+2. Sample matching tool calls and paired output status with `trace-index query template run search-tool-calls -p query='target-token' --format tsv` (or filter by `-p tool_name=...`, `-p failed_only=true`, `-p runtime=...`, or `-p session=...`; `query` searches bounded tool arguments and shell commands on Format 6+, not `tool_name`).
+3. When you need to extract and aggregate structured tokens across matching tool call inputs from every Runtime, combine `tool_call_search(search_query('...'))` with exact verification, `regexp_extract_all(...)`, and `json_each(...)` in custom `query run` SQL:
+
+```sql
+WITH candidates AS (
+  SELECT c.item_id,
+         c.session_id,
+         json_extract(c.semantic, '$.value.tool_name') AS tool_name,
+         CAST(
+           COALESCE(
+             (
+               SELECT group_concat(json_extract(cf.value, '$.text.value'), char(10))
+               FROM json_each(c.semantic, '$.value.shell_fragments') AS cf
+             ),
+             json_extract(c.semantic, '$.value.arguments')
+           ) AS TEXT
+         ) AS input_text
+  FROM tool_call_search(search_query('target-token')) AS fts
+  JOIN items AS c ON c.item_id = fts.rowid
+  WHERE json_extract(c.semantic, '$.role')
+        IN ('agent.tool_call', 'agent.tool_call.shell')
+)
+SELECT s.runtime,
+       c.tool_name,
+       m.value AS extracted_value,
+       COUNT(*) AS occurrences,
+       COUNT(DISTINCT c.item_id) AS calls
+FROM candidates AS c
+JOIN sessions AS s USING (session_id)
+JOIN json_each(
+  regexp_extract_all(c.input_text, 'target-token/([a-z0-9_-]+)', 1)
+) AS m
+WHERE instr(lower(COALESCE(c.input_text, '')), 'target-token') > 0
+GROUP BY s.runtime, c.tool_name, m.value
+ORDER BY calls DESC, occurrences DESC
+LIMIT 20;
+```
 
 Join tool calls directly to `tool.output` Items so SQLite probes the `call_item_id` expression index:
 
@@ -357,7 +397,7 @@ LIMIT 20;
 
 ## Match and extract patterns with regular expressions
 
-Read-only SQL connections register linear-time regular expression helpers (`REGEXP`, `regexp_extract`, and `regexp_extract_all`) backed by Rust's `regex` engine (no catastrophic backtracking). Narrow candidates first using indexed filters such as `runtime`, `session_id`, `semantic.role`, `occurred_at`, or `item_search`, then apply regex matching or extraction to the scoped text:
+Read-only SQL connections register linear-time regular expression helpers (`REGEXP`, `regexp_extract`, and `regexp_extract_all`) backed by Rust's `regex` engine (no catastrophic backtracking). Narrow candidates first using indexed filters such as `runtime`, `session_id`, `semantic.role`, `occurred_at`, `item_search`, or `tool_call_search`, then apply regex matching or extraction to the scoped text:
 
 - `text REGEXP pattern` returns `1` on match, `0` otherwise, or `NULL` when either operand is `NULL`.
 - `regexp_extract(text, pattern[, group])` returns the first match (group `0` by default, or the specified capture group) as text, or `NULL` when unmatched (including when an optional capture group did not participate) or given `NULL`.

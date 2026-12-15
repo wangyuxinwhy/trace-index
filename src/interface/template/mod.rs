@@ -28,6 +28,10 @@ const BUILTIN_SOURCES: &[(&str, &str)] = &[
     ),
     ("search-items", include_str!("builtin/search-items.sql")),
     (
+        "search-tool-calls",
+        include_str!("builtin/search-tool-calls.sql"),
+    ),
+    (
         "search-tool-outputs",
         include_str!("builtin/search-tool-outputs.sql"),
     ),

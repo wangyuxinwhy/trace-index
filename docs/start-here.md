@@ -55,7 +55,7 @@ Item ──cites──> one or more physical Records
 - `loops` identifies outer execution lifecycles inside Sessions.
 - `items` contains the individually queryable facts produced in those contexts.
 
-`blobs` and `item_search` are additional access relations. `blobs` resolves bounded Semantic text by id; `item_search` retrieves text-search candidates over selected Semantic text. Neither is another domain object.
+`blobs`, `item_search`, and `tool_call_search` (Format 6+) are additional access relations. `blobs` resolves bounded Semantic text by id; `item_search` retrieves text-search candidates over selected conversation Semantic text; `tool_call_search` retrieves candidates over bounded `agent.tool_call` and `agent.tool_call.shell` input text (excluding `tool_name` and `tool.output`). None is another domain object.
 
 ## 5. Read Items in a Session or Loop
 
@@ -158,7 +158,7 @@ LIMIT 20;
 
 Search retrieval is case-folded and intentionally broader than exact literal matching. A candidate is not proof of a match: join `rowid` to `items.item_id`, select the BlobRef defined by that Item's `semantic.role`, join `blobs`, and exact-check `blobs.text` with `instr()`.
 
-`item_search` covers only semantic text explicitly selected by the Item contract (tool output is not indexed). For single-character or punctuation-only literals, first narrow with `sessions`, `loops`, or `semantic.role`, then join the referenced Blobs and scan that smaller text set with `instr()`.
+`item_search` covers only conversation Semantic text explicitly selected by the Item contract (tool calls and tool output are not in `item_search`). To search tool call arguments or shell commands on Format 6+, use the built-in `search-tool-calls` template (or `tool_call_search(search_query('...'))` with exact verification on `items.semantic`; `tool_call_search` excludes `tool_name` and `tool.output`). For tool outputs, use `search-tool-outputs`. For single-character or punctuation-only literals, first narrow with `sessions`, `loops`, or `semantic.role`, then join the referenced Blobs and scan that smaller text set with `instr()`.
 
 When the input contains only partial natural-language clues, use several literal anchors, compare compact candidate Sessions against the supplied scope, and expand only supported candidates. Do not dump every hit; preserve ambiguity when the available evidence does not identify one Session. The complete funnel, Format 2/3/4 read-only compatibility notes, and bounded SQL patterns are in `trace-index docs get how-to/search-literals`.
 

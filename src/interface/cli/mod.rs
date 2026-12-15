@@ -32,6 +32,7 @@ pub(crate) const ROOT_AFTER_HELP: &str = r"Start here (for Agents):
     recent-sessions      List recently active sessions (runtime, cwd, since, until)
     search-sessions      FTS candidate hits aggregated by session (query*, runtime, exclude_session, cwd, roles, since, until, min_hits)
     search-items         FTS candidate items with match-centered previews (query*, session, exclude_session, runtime, roles, since, until, contains, sort, include_provenance, max_chars)
+    search-tool-calls    Search/list tool calls paired with tool.output; query searches arguments/commands, not tool_name (query, tool_name, runtime, session, exclude_session, since, until, failed_only, include_provenance, max_chars)
     search-tool-outputs  Search/inspect tool.output items paired with calling tool metadata (query, session, runtime, tool_name, failed_only, since, until, include_provenance, max_chars)
     session-loops        Outline one session's loops with UTC start timestamp, counts, outcome, and request/answer previews (session*, since, until, tail_loops, from_loop, to_loop, max_chars)
     session-transcript   Read one session timeline (session*, since, until, tail_loops, from_loop, to_loop, after_item_id, roles, include_reasoning, include_tools, include_runtime, include_provenance, max_chars)
@@ -91,7 +92,7 @@ Semantic role vocabulary:
 
 Public SQL surface (do not query internal storage tables):
   Domain Relations: sources, records, sessions, loops, items
-  Access Relations: blobs, item_search (text lookup and candidate retrieval; not domain objects)
+  Access Relations: blobs, item_search, tool_call_search (text lookup and candidate retrieval; not domain objects)
   Caller-owned data: session_metadata (independent JSON store; see `session --help` and `docs get how-to/session-metadata`)
 
   Public columns (exact names; use `schema get <RELATION>... --compact` for types/nullability):
@@ -102,6 +103,7 @@ Public SQL surface (do not query internal storage tables):
     items             item_id, session_id, loop_id, loop_position, occurred_at, record_ids, semantic
     blobs             blob_id, text, full_bytes, estimated_tokens
     item_search       text
+    tool_call_search  input_text
     session_metadata  session_id, runtime, native_id, metadata, version, updated_at
 
 Session identity:
@@ -114,7 +116,7 @@ Query correctly:
   3. Read non-text semantic.value members directly; join blobs only for text.
   4. Follow record_ids only for exact Runtime evidence or index-integrity debugging.
   5. Use `schema get` for column types/nullability and `docs get <topic> --list-sections / --section <heading>` for targeted docs (e.g. `docs get reference/public-schema --section 'Semantic SQL encoding'`).
-  6. Text search (Format 5+): `item_search(search_query('...'))` (`rowid = items.item_id`) excludes tool calls, tool.output, and runtime bookkeeping—use `search-tool-outputs` or `shell-calls` for tool execution/outputs.
+  6. Text search: `item_search(search_query('...'))` (Format 5+, `rowid = items.item_id`) covers conversation text (excludes tool calls, tool.output, and runtime bookkeeping); `tool_call_search(search_query('...'))` (Format 6+, `rowid = items.item_id`) covers bounded `agent.tool_call`/`agent.tool_call.shell` inputs (excludes `tool_name` and `tool.output`)—use `search-tool-calls`, `search-tool-outputs`, or `shell-calls` for tool calls/outputs.
   7. `query run` accepts positional SQL, `--sql <SQL>`, `--file`, or piped stdin (`--stdin` optional when piped). Check stderr for `notice:` (or JSON `complete: false` and `hint`) before treating results as exhaustive.
 
 Investigation defaults (details in `docs get how-to/query-evidence`):

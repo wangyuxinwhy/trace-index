@@ -458,7 +458,7 @@ fn root_help_teaches_the_current_control_plane_and_model() {
         "The Agent response marked as final for a Loop.",
         "Instructions injected by the Runtime or harness, not Human input.",
         "Domain Relations: sources, records, sessions, loops, items",
-        "Access Relations: blobs, item_search",
+        "Access Relations: blobs, item_search, tool_call_search",
         "Start from items and select facts with semantic.role",
         "Investigation defaults (details in `docs get how-to/query-evidence`):",
         "Orient with the conversation spine:",
@@ -1320,10 +1320,12 @@ fn query_templates_and_parameterized_query_run_work_end_to_end() {
         "recent-sessions",
         "search-items",
         "search-sessions",
+        "search-tool-calls",
         "search-tool-outputs",
         "session-loops",
         "session-transcript",
         "shell-calls",
+        "tool-usage",
     ] {
         assert!(
             template_names.contains(&expected),
