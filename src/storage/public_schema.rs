@@ -246,6 +246,20 @@ public_virtual_table! {
 }
 
 public_virtual_table! {
+    /// Term-oriented FTS5 candidate index (Format 6+) over bounded, pre-tokenized
+    /// `agent.tool_call` argument string leaves and `agent.tool_call.shell` command
+    /// text (excludes `tool_name` and `tool.output`) with `bm25()` ranking. `rowid`
+    /// is the matching `items.item_id`; query with `tool_call_search(search_query('...'))`
+    /// (or `WHERE tool_call_search MATCH search_query('...')`) and exact-check
+    /// candidate text against `items.semantic`.
+    pub(crate) const TOOL_CALL_SEARCH = "tool_call_search" {
+        /// Contentless FTS MATCH operand. Reading it returns NULL; obtain exact
+        /// tool input text from `items.semantic`.
+        input_text: Option<String>,
+    }
+}
+
+public_virtual_table! {
     /// Caller-owned, uninterpreted Session JSON from the independent metadata database.
     pub(crate) const METADATA_COLUMNS = "session_metadata" {
         /// Current index join key, absent when the target is not indexed.
@@ -275,6 +289,7 @@ pub(crate) const PUBLIC_RELATIONS: &[PublicRelation] = &[
     ITEMS,
     BLOBS,
     ITEM_SEARCH,
+    TOOL_CALL_SEARCH,
     SESSION_METADATA,
 ];
 
@@ -342,6 +357,9 @@ pub(crate) fn validate_public_relations(
         .context("failed to inspect public relations")?;
 
     for relation in PUBLIC_RELATIONS {
+        if relation.name == TOOL_CALL_SEARCH.name && storage_format < 6 {
+            continue;
+        }
         let expected_kind = match relation.kind {
             PublicRelationKind::View { .. } => "view",
             PublicRelationKind::VirtualTable => "table",
@@ -415,6 +433,7 @@ mod tests {
                 "items",
                 "blobs",
                 "item_search",
+                "tool_call_search",
                 "session_metadata"
             ]
         );
@@ -445,7 +464,7 @@ mod tests {
         }
     }
 
-    fn expected_columns() -> [(&'static str, &'static [&'static str]); 8] {
+    fn expected_columns() -> [(&'static str, &'static [&'static str]); 9] {
         [
             ("sources", &["source_id", "locator", "runtime"][..]),
             (
@@ -504,6 +523,7 @@ mod tests {
                 &["blob_id", "text", "full_bytes", "estimated_tokens"][..],
             ),
             ("item_search", &["text"][..]),
+            ("tool_call_search", &["input_text"][..]),
             (
                 "session_metadata",
                 &[
@@ -520,15 +540,23 @@ mod tests {
 
     #[test]
     fn declares_contentless_search_operand_nullable() {
-        let search_text = PUBLIC_RELATIONS
-            .iter()
-            .find(|relation| relation.name == "item_search")
-            .and_then(|relation| relation.columns.first())
-            .expect("search text contract");
-        assert!(search_text.nullable, "item_search.text must be nullable");
-        assert!(
-            search_text.description.contains("Reading it returns NULL"),
-            "item_search.text must document NULL reads"
-        );
+        for (relation_name, column_name) in
+            [("item_search", "text"), ("tool_call_search", "input_text")]
+        {
+            let search_col = PUBLIC_RELATIONS
+                .iter()
+                .find(|relation| relation.name == relation_name)
+                .and_then(|relation| relation.columns.first())
+                .expect("search operand contract");
+            assert_eq!(search_col.name, column_name);
+            assert!(
+                search_col.nullable,
+                "{relation_name}.{column_name} must be nullable"
+            );
+            assert!(
+                search_col.description.contains("Reading it returns NULL"),
+                "{relation_name}.{column_name} must document NULL reads"
+            );
+        }
     }
 }

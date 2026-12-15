@@ -1229,9 +1229,27 @@ mod tests {
             .expect("query fts")
             .collect::<rusqlite::Result<Vec<_>>>()
             .expect("collect fts");
-        let trigram_hits = term_hits.clone();
+        let tool_hits = conn
+            .prepare(
+                "SELECT i.loop_position, json_extract(i.semantic, '$.role')
+                   FROM tool_call_search s
+                   JOIN domain_items i ON i.id = s.rowid
+                  WHERE tool_call_search MATCH 'readme'
+                  ORDER BY i.id",
+            )
+            .expect("prep tool fts")
+            .query_map([], |r| {
+                Ok(format!(
+                    "{:?}:{}",
+                    r.get::<_, Option<i64>>(0)?,
+                    r.get::<_, String>(1)?
+                ))
+            })
+            .expect("query tool fts")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("collect tool fts");
 
-        (loops, items, trigram_hits, term_hits)
+        (loops, items, tool_hits, term_hits)
     }
 
     #[test]
@@ -1331,9 +1349,14 @@ mod tests {
         write_initial(&mut fresh_store, "/tmp/s.jsonl", 8, &appended);
         let snap = snapshot_domain(inc_store.connection());
         assert_eq!(
-            snap.2.len(),
+            snap.3.len(),
             4,
-            "all four 'hello' items indexed in trigram FTS"
+            "all four 'hello' items indexed in item_search"
+        );
+        assert_eq!(
+            snap.2.len(),
+            1,
+            "README.md tool call indexed in tool_call_search"
         );
         assert_eq!(snap, snapshot_domain(fresh_store.connection()));
     }
@@ -1487,6 +1510,34 @@ mod tests {
             )
             .expect("terms check");
         assert_eq!(stale_terms, 0);
+
+        let count_tool_hits = |conn: &Connection| -> i64 {
+            conn.query_row(
+                "SELECT COUNT(*) FROM tool_call_search WHERE tool_call_search MATCH 'readme'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count tool_call_search hits")
+        };
+        revised.loops[1].items.push(tool_call_item(3, "call-stale"));
+        run_sync(
+            &mut inc_store,
+            source_id,
+            4..4,
+            &mut record_ids,
+            &mut revised,
+        );
+        assert_eq!(count_tool_hits(inc_store.connection()), 1);
+
+        revised.loops[1].items.pop();
+        run_sync(
+            &mut inc_store,
+            source_id,
+            4..4,
+            &mut record_ids,
+            &mut revised,
+        );
+        assert_eq!(count_tool_hits(inc_store.connection()), 0);
 
         write_initial(&mut fresh_store, "/tmp/edit.jsonl", 4, &revised);
         assert_eq!(

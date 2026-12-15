@@ -724,12 +724,19 @@ fn check_existing_database_format(path: &Path, issues: &mut Vec<ConfigCheckIssue
     };
     let current = crate::storage::schema::STORAGE_FORMAT;
     if version != 0 && version != current {
+        let message = if version == 5 && current == 6 {
+            format!(
+                "existing database uses Storage Format {version} (current build writes Format {current}); read commands remain compatible, and the next `index sync` or `index watch` will migrate it in place without re-scanning sources"
+            )
+        } else {
+            format!(
+                "existing database uses Storage Format {version} (current build writes Format {current}); read commands remain compatible, while `index sync` and `index watch` require rebuilding into a new Format {current} database"
+            )
+        };
         issues.push(ConfigCheckIssue {
             level: ConfigCheckLevel::Warning,
             code: "database_format_upgrade_required",
-            message: format!(
-                "existing database uses Storage Format {version} (current build writes Format {current}); read commands remain compatible, while `index sync` and `index watch` require rebuilding into a new Format {current} database"
-            ),
+            message,
             path: Some(path.to_path_buf()),
         });
     }

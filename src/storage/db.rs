@@ -13,10 +13,10 @@ use super::blob::decode_blob_text;
 use super::public_schema::{recreate_public_views, validate_public_relations};
 use super::regex::register_regex_functions;
 use super::schema::{
-    CREATE_SCHEMA, CREATE_SECONDARY_INDEXES, DROP_SECONDARY_INDEXES, SECONDARY_INDEX_NAMES,
-    STORAGE_FORMAT, secondary_index_needs_upgrade,
+    CREATE_SCHEMA, CREATE_SECONDARY_INDEXES, CREATE_TOOL_CALL_SEARCH, DROP_SECONDARY_INDEXES,
+    SECONDARY_INDEX_NAMES, STORAGE_FORMAT, secondary_index_needs_upgrade,
 };
-use super::search::make_term_search_query;
+use super::search::{extract_tool_call_search_text, make_term_search_query};
 use super::snippet::extract_search_snippet;
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
@@ -402,7 +402,7 @@ impl Store {
     }
 
     /// Ensures every secondary query index exists with its current covering
-    /// definition on an existing Format 5 database.
+    /// definition on an existing database.
     ///
     /// Already-current databases return after a read-only `sqlite_schema` check
     /// without acquiring a write lock. When an index is missing (interrupted
@@ -486,21 +486,26 @@ impl Store {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .context("failed to read storage format")?;
 
-        if version != 0 && version != STORAGE_FORMAT {
+        if version != 0 && version != 5 && version != STORAGE_FORMAT {
             bail!(
                 "storage format {version} does not match current format {STORAGE_FORMAT}; \
                  create a new index database and reindex the source JSONL files"
             );
         }
 
-        if version == STORAGE_FORMAT {
+        if version == 5 {
+            self.validate_schema()?;
+            self.migrate_format_5_to_6()?;
+        }
+
+        if version == 5 || version == STORAGE_FORMAT {
             let validated_version = self.validate_schema()?;
             self.ensure_adapter_revision_column()?;
             self.ensure_projection_revision_column()?;
             super::runtime_constraints::ensure_current_runtimes(&mut self.connection)?;
-            // A cold build defers query-only indexes, and Format 5 upgrades may
-            // add or widen covering query indexes in place. Already-current
-            // databases take a lock-free read-only fast path.
+            // A cold build defers query-only indexes, and in-place upgrades may
+            // add or widen covering query indexes. Already-current databases
+            // take a lock-free read-only fast path.
             self.ensure_secondary_indexes()?;
             self.connect_public_virtual_tables(validated_version)?;
             return Ok(());
@@ -527,6 +532,100 @@ impl Store {
         transaction
             .commit()
             .context("failed to commit schema transaction")?;
+        Ok(())
+    }
+
+    /// Atomically migrates a Storage Format 5 database to Format 6 in place
+    /// inside one `IMMEDIATE` transaction without re-scanning source files.
+    ///
+    /// Creates `tool_call_search` and its `AFTER DELETE ON domain_items`
+    /// trigger, backfills bounded pre-tokenized tool-call inputs directly from
+    /// persisted `domain_items.semantic` rows, and sets `PRAGMA user_version = 6`.
+    fn migrate_format_5_to_6(&mut self) -> Result<()> {
+        let started = Instant::now();
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .context("failed to start Format 5 -> 6 migration transaction")?;
+
+        // Re-check under the write lock in case a concurrent writer already
+        // finished migrating while we waited.
+        let current_version: u32 = transaction
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .context("failed to inspect storage format during migration")?;
+        if current_version == STORAGE_FORMAT {
+            return Ok(());
+        }
+        if current_version != 5 {
+            bail!(
+                "storage format {current_version} changed unexpectedly during Format 5 -> 6 migration"
+            );
+        }
+
+        let non_empty: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM domain_items) OR EXISTS(SELECT 1 FROM trace_sources)",
+                [],
+                |row| row.get(0),
+            )
+            .context("failed to inspect whether the database is empty")?;
+        if non_empty {
+            eprintln!(
+                "trace-index: migrating storage format 5 -> 6 (building tool_call_search)..."
+            );
+        }
+
+        transaction
+            .execute_batch(CREATE_TOOL_CALL_SEARCH)
+            .context("failed to create tool_call_search table and delete trigger")?;
+
+        let mut indexed_tool_calls = 0_u64;
+        {
+            let mut select = transaction
+                .prepare("SELECT id, semantic FROM domain_items ORDER BY id")
+                .context("failed to prepare tool_call_search backfill query")?;
+            let mut insert = transaction
+                .prepare("INSERT INTO tool_call_search(rowid, input_text) VALUES (?1, ?2)")
+                .context("failed to prepare tool_call_search backfill insert")?;
+            let mut rows = select
+                .query([])
+                .context("failed to query domain_items for tool_call_search backfill")?;
+            while let Some(row) = rows
+                .next()
+                .context("failed to read domain_items row during backfill")?
+            {
+                let item_id: i64 = row.get(0)?;
+                let semantic_bytes = match row.get_ref(1)? {
+                    rusqlite::types::ValueRef::Text(bytes) => bytes,
+                    other => bail!(
+                        "stored Item semantic must be UTF-8 text, found {:?}",
+                        other.data_type()
+                    ),
+                };
+                let semantic_json = std::str::from_utf8(semantic_bytes)
+                    .context("stored Item semantic is not valid UTF-8")?;
+                if let Some(input_text) = extract_tool_call_search_text(semantic_json) {
+                    insert
+                        .execute(rusqlite::params![item_id, input_text])
+                        .context("failed to insert backfilled tool_call_search entry")?;
+                    indexed_tool_calls += 1;
+                }
+            }
+        }
+
+        transaction
+            .pragma_update(None, "user_version", STORAGE_FORMAT)
+            .context("failed to update user_version to Storage Format 6")?;
+        transaction
+            .commit()
+            .context("failed to commit Format 5 -> 6 migration")?;
+
+        if non_empty {
+            eprintln!(
+                "trace-index: migrated storage format 5 -> 6 ({indexed_tool_calls} tool calls indexed in {:.1}s)",
+                started.elapsed().as_secs_f64()
+            );
+        }
         Ok(())
     }
 
@@ -589,10 +688,9 @@ impl Store {
 
     fn validate_schema(&self) -> Result<u32> {
         let version = self.storage_format()?;
-        // Format 5 promotes term-oriented FTS5 search into the single
-        // `item_search` relation and drops the redundant trigram table.
-        // Formats 2, 3, and 4 remain read-only queryable in place.
-        if !matches!(version, 2 | 3 | 4 | STORAGE_FORMAT) {
+        // Format 6 adds `tool_call_search` on top of Format 5.
+        // Formats 2, 3, 4, and 5 remain read-only queryable in place.
+        if !matches!(version, 2 | 3 | 4 | 5 | STORAGE_FORMAT) {
             bail!(
                 "storage format {version} does not match current format {STORAGE_FORMAT}; \
                 create a new index database and reindex the source JSONL files"
@@ -604,7 +702,10 @@ impl Store {
     }
 
     fn connect_public_virtual_tables(&self, storage_format: u32) -> Result<()> {
-        let sql = if storage_format == 4 {
+        let sql = if storage_format >= 6 {
+            "SELECT rowid FROM item_search WHERE 0;
+             SELECT rowid FROM tool_call_search WHERE 0;"
+        } else if storage_format == 4 {
             "SELECT rowid FROM item_search WHERE 0;
              SELECT rowid FROM item_search_terms WHERE 0;"
         } else {
@@ -672,7 +773,7 @@ pub(super) fn register_query_functions(connection: &Connection, storage_format: 
                     std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         format!(
-                            "search_query() requires Storage Format 4 or 5 (this database is Format {storage_format}); use item_search(trigram_query('...')) or rebuild as Format {STORAGE_FORMAT}"
+                            "search_query() requires Storage Format 4 or newer (this database is Format {storage_format}); use item_search(trigram_query('...')) or rebuild as Format {STORAGE_FORMAT}"
                         ),
                     )
                     .into(),
@@ -1268,14 +1369,16 @@ mod tests {
     }
 
     #[test]
-    fn opens_format_3_and_format_4_databases_read_only() {
+    fn opens_format_3_4_and_5_databases_read_only() {
         let directory = tempdir().expect("temp directory");
         let format3_db = directory.path().join("format3.sqlite");
         let store = Store::open(&format3_db).expect("create index");
         store
             .connection()
             .execute_batch(
-                "DROP TABLE item_search;
+                "DROP TRIGGER delete_tool_call_search_after_item_delete;
+                 DROP TABLE tool_call_search;
+                 DROP TABLE item_search;
                  CREATE VIRTUAL TABLE item_search USING fts5(
                      text, content = '', tokenize = 'trigram', detail = 'none', contentless_delete = 1
                  );
@@ -1308,7 +1411,9 @@ mod tests {
         store4
             .connection()
             .execute_batch(
-                "DROP TABLE item_search;
+                "DROP TRIGGER delete_tool_call_search_after_item_delete;
+                 DROP TABLE tool_call_search;
+                 DROP TABLE item_search;
                  CREATE VIRTUAL TABLE item_search USING fts5(
                      text, content = '', tokenize = 'trigram', detail = 'none', contentless_delete = 1
                  );
@@ -1322,6 +1427,235 @@ mod tests {
 
         let reader4 = Store::open_read_only(&format4_db).expect("open format 4 database read-only");
         assert_eq!(reader4.storage_format().expect("format"), 4);
+
+        let format5_db = directory.path().join("format5.sqlite");
+        let store5 = Store::open(&format5_db).expect("create index");
+        store5
+            .connection()
+            .execute_batch(
+                "DROP TRIGGER delete_tool_call_search_after_item_delete;
+                 DROP TABLE tool_call_search;
+                 PRAGMA user_version = 5;",
+            )
+            .expect("downgrade fixture to format 5 shape");
+        drop(store5);
+
+        let reader5 = Store::open_read_only(&format5_db).expect("open format 5 database read-only");
+        assert_eq!(reader5.storage_format().expect("format"), 5);
+    }
+
+    fn migration_fixture_items() -> Vec<crate::adapters::projection::ItemProjection> {
+        use crate::adapters::projection::{ItemDetail, ItemProjection, ToolOutputFacts};
+        use crate::adapters::semantic;
+
+        let item = |seq: u64, role: &str, detail: ItemDetail| ItemProjection {
+            seq,
+            record_seq: seq,
+            secondary_seqs: Vec::new(),
+            ts_ms: Some(1_000 + i64::try_from(seq).expect("seq")),
+            semantic_role: role.to_owned(),
+            basis: semantic::basis::RECORD_KIND.to_owned(),
+            preview: None,
+            detail,
+            linked_session_native_id: None,
+            searchable: false,
+        };
+        vec![
+            item(
+                0,
+                semantic::HUMAN_REQUEST,
+                ItemDetail::Message { has_images: false },
+            ),
+            item(
+                1,
+                semantic::AGENT_TOOL_CALL,
+                ItemDetail::ToolCall {
+                    call_id: "c1".to_owned(),
+                    name: Some("hiddenToolName".to_owned()),
+                    cmd: None,
+                    cmd_lang: None,
+                    workdir: None,
+                    args: Some(
+                        r#"{"file_path":"docs/SKILL.md","note":"智能体使用指南"}"#.to_owned(),
+                    ),
+                    syntax: None,
+                },
+            ),
+            item(
+                2,
+                semantic::AGENT_TOOL_CALL,
+                ItemDetail::ToolCall {
+                    call_id: "c2".to_owned(),
+                    name: Some("exec_command".to_owned()),
+                    cmd: Some("rg SKILL.md src/".to_owned()),
+                    cmd_lang: Some(crate::shell::syntax::lang::SHELL),
+                    workdir: None,
+                    args: Some(r#"{"cmd":"rg SKILL.md"}"#.to_owned()),
+                    syntax: None,
+                },
+            ),
+            item(
+                3,
+                semantic::TOOL_OUTPUT,
+                ItemDetail::ToolOutput {
+                    call_id: "c1".to_owned(),
+                    output: None,
+                    facts: ToolOutputFacts {
+                        exit_code: Some(0),
+                        nonzero_exit: Some(false),
+                        ..Default::default()
+                    },
+                },
+            ),
+        ]
+    }
+
+    fn seed_fresh_format_6_migration_fixture(fresh: &mut Store) {
+        let mut blobs = crate::storage::blob::BlobCache::default();
+        let mut telemetry = crate::indexing::telemetry::IndexTelemetry::new();
+        let tx = fresh.connection_mut().transaction().expect("fresh tx");
+        tx.execute(
+            "INSERT INTO trace_sources(id, adapter, path, status)
+             VALUES (1, 'codex', '/nonexistent/deleted-source.jsonl', 'complete')",
+            [],
+        )
+        .expect("insert source");
+        let mut record_ids = std::collections::HashMap::new();
+        for seq in 0_u64..4 {
+            tx.execute(
+                "INSERT INTO trace_records(source_id, seq, byte_offset, byte_length, raw_hash, parse_status)
+                 VALUES (1, ?1, ?1, 10, 'h', 'ok')",
+                [i64::try_from(seq).expect("seq")],
+            )
+            .expect("insert record");
+            record_ids.insert(seq, tx.last_insert_rowid());
+        }
+        let mut shell_parser = crate::shell::syntax::ShellParser::new();
+        let mut session = crate::adapters::projection::SessionProjection {
+            runtime: None,
+            session_uuid: "sess-deleted-src".to_owned(),
+            identity_confirmed: true,
+            start_seq: 0,
+            started_at: None,
+            cwd: None,
+            title: None,
+            forked_from_native_id: None,
+            forked_from_locator: None,
+            forked_from_record_seq: None,
+            delegated_from_native_id: None,
+            delegated_from_record_seq: None,
+            items: migration_fixture_items(),
+            loops: Vec::new(),
+        };
+        shell_parser.parse_declared_commands(&mut session, 64 * 1024);
+        crate::storage::persist::write_session(
+            &tx,
+            1,
+            &session,
+            &record_ids,
+            &mut blobs,
+            &mut telemetry,
+        )
+        .expect("write fresh session");
+        tx.commit().expect("commit fresh");
+    }
+
+    #[test]
+    fn write_open_migrates_format_5_to_6_in_place_matching_fresh_build() {
+        let dir = tempdir().expect("tempdir");
+        let migrated_db = dir.path().join("migrated.sqlite");
+        let fresh_db = dir.path().join("fresh.sqlite");
+
+        {
+            let store = Store::open(&migrated_db).expect("create db");
+            store
+                .connection()
+                .execute_batch(
+                    r#"
+                    DROP TRIGGER delete_tool_call_search_after_item_delete;
+                    DROP TABLE tool_call_search;
+                    INSERT INTO trace_sources(id, adapter, path, status)
+                    VALUES (1, 'codex', '/nonexistent/deleted-source.jsonl', 'complete');
+                    INSERT INTO trace_records(id, source_id, seq, byte_offset, byte_length, raw_hash, parse_status)
+                    VALUES (1, 1, 0, 0, 10, 'h1', 'ok');
+                    INSERT INTO domain_sessions(id, runtime, native_id)
+                    VALUES (1, 'codex', 'sess-deleted-src');
+                    INSERT INTO session_sources(session_id, source_id, identity_record_id)
+                    VALUES (1, 1, 1);
+                    INSERT INTO domain_items(id, session_id, source_id, occurred_at, semantic) VALUES
+                        (1, 1, 1, 1000, '{"role":"human.request","value":{"has_images":false},"evidence_strength":"structural"}'),
+                        (2, 1, 1, 1001, '{"role":"agent.tool_call","value":{"tool_name":"hiddenToolName","arguments":{"file_path":"docs/SKILL.md","note":"智能体使用指南"}},"evidence_strength":"structural"}'),
+                        (3, 1, 1, 1002, '{"role":"agent.tool_call.shell","value":{"tool_name":"exec_command","arguments":{"cmd":"rg SKILL.md"},"shell_fragments":[{"text":{"value":"rg SKILL.md src/","full_bytes":16,"estimated_tokens":4},"completeness":"complete","statements":[]}]},"evidence_strength":"structural"}'),
+                        (4, 1, 1, 1003, '{"role":"tool.output","value":{"call_item_id":2,"exit_code":0,"failed":false},"evidence_strength":"structural"}');
+                    PRAGMA user_version = 5;
+                    "#,
+                )
+                .expect("seed format 5 fixture");
+        }
+
+        let ro = Store::open_read_only(&migrated_db).expect("read-only open format 5");
+        assert_eq!(ro.storage_format().expect("format"), 5);
+        drop(ro);
+
+        let migrated = Store::open(&migrated_db).expect("migrate 5 -> 6");
+        assert_eq!(
+            migrated.storage_format().expect("migrated format"),
+            super::STORAGE_FORMAT
+        );
+        let preserved_path: String = migrated
+            .connection()
+            .query_row("SELECT path FROM trace_sources WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .expect("source preserved");
+        assert_eq!(preserved_path, "/nonexistent/deleted-source.jsonl");
+
+        let mut fresh = Store::open(&fresh_db).expect("create fresh format 6");
+        seed_fresh_format_6_migration_fixture(&mut fresh);
+
+        for query in ["SKILL.md", "智能体使用", "hiddenToolName", "exec_command"] {
+            let query_hits = |conn: &Connection| -> Vec<i64> {
+                conn.prepare("SELECT rowid FROM tool_call_search(search_query(?1)) ORDER BY rowid")
+                    .expect("prepare search")
+                    .query_map([query], |row| row.get(0))
+                    .expect("run search")
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .expect("collect hits")
+            };
+            let migrated_hits = query_hits(migrated.connection());
+            assert_eq!(
+                migrated_hits,
+                query_hits(fresh.connection()),
+                "migrated vs fresh mismatch for query {query:?}"
+            );
+            match query {
+                "SKILL.md" => assert_eq!(migrated_hits, vec![2, 3]),
+                "智能体使用" => assert_eq!(migrated_hits, vec![2]),
+                "hiddenToolName" | "exec_command" => assert!(migrated_hits.is_empty()),
+                _ => unreachable!(),
+            }
+        }
+
+        migrated
+            .connection()
+            .execute("DELETE FROM domain_items WHERE id = 2", [])
+            .expect("delete migrated item");
+        let after_del: Vec<i64> = migrated
+            .connection()
+            .prepare("SELECT rowid FROM tool_call_search(search_query('SKILL.md')) ORDER BY rowid")
+            .expect("prepare post-delete")
+            .query_map([], |row| row.get(0))
+            .expect("query post-delete")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("collect post-delete");
+        assert_eq!(after_del, vec![3]);
+        migrated
+            .connection()
+            .execute(
+                "INSERT INTO tool_call_search(tool_call_search) VALUES('integrity-check')",
+                [],
+            )
+            .expect("integrity-check on migrated DB");
     }
 
     #[test]

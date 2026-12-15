@@ -225,6 +225,13 @@ mod tests {
         );
         connection.execute_batch(&ddl).unwrap();
         recreate_public_views(&connection).unwrap();
+        // Simulate Format 5 database without Format 6 `tool_call_search`.
+        connection
+            .execute_batch(
+                "DROP TRIGGER delete_tool_call_search_after_item_delete;
+                 DROP TABLE tool_call_search;",
+            )
+            .unwrap();
         // Simulate pre-canonical Format 5 `sources` view that returned `s.adapter` directly.
         connection
             .execute_batch(
@@ -370,7 +377,7 @@ mod tests {
                     .connection()
                     .query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))
                     .unwrap(),
-                5
+                crate::storage::schema::STORAGE_FORMAT
             );
         }
     }

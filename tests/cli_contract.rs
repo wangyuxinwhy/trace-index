@@ -631,6 +631,7 @@ fn sync_schema_and_query_form_one_machine_readable_workflow() {
             "items",
             "blobs",
             "item_search",
+            "tool_call_search",
             "session_metadata"
         ]
     );
@@ -677,6 +678,7 @@ fn sync_schema_and_query_form_one_machine_readable_workflow() {
             "blobs",
             &["blob_id", "text", "full_bytes", "estimated_tokens"][..],
         ),
+        ("tool_call_search", &["input_text"][..]),
     ] {
         let schema = compact_json(&run(&[
             "--db",
