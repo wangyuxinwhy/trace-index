@@ -839,6 +839,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "notify",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

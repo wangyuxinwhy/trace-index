@@ -160,10 +160,9 @@ pub fn query_sql_with_params(
         .connection()
         .progress_handler(0, None::<fn() -> bool>)?;
     match result {
-        Err(error) if is_query_interrupted(&error) => Err(error.context(format!(
-            "query exceeded the {}-second timeout; narrow by source, project, actor, or time, or estimate candidate density with COUNT or GROUP BY before fetching rows",
-            timeout.as_secs_f64()
-        ))),
+        Err(error) if is_query_interrupted(&error) => {
+            Err(error.context(format_timeout_diagnostic(store, sql, params, timeout)))
+        }
         Err(error) if has_literal_newline_escape(sql) && is_unrecognized_token(&error) => {
             Err(error.context(
                 "SQL contains a literal `\\n`; pass real newlines with `--stdin` and a quoted heredoc, or use `--file`",
@@ -203,6 +202,111 @@ pub fn query_sql_with_params(
         }
         result => result,
     }
+}
+
+const EXPLAIN_TIMEOUT: Duration = Duration::from_millis(50);
+const MAX_EXPLAIN_PLAN_LINES: usize = 24;
+const MAX_EXPLAIN_INDENT_DEPTH: usize = 6;
+const MAX_EXPLAIN_DETAIL_BYTES: usize = 240;
+
+fn format_timeout_diagnostic(
+    store: &Store,
+    sql: &str,
+    params: &BTreeMap<String, SqlParamValue>,
+    timeout: Duration,
+) -> String {
+    let mut message = format!(
+        "query exceeded the {}-second timeout; narrow by runtime, session_id, semantic.role, or occurred_at, or estimate candidate density with COUNT or GROUP BY before fetching rows",
+        timeout.as_secs_f64()
+    );
+    if let Some(plan) = explain_query_plan_for_timeout(store, sql, params) {
+        message.push_str("\nEXPLAIN QUERY PLAN:\n");
+        message.push_str(&plan);
+    }
+    message
+}
+
+/// Runs a bounded `EXPLAIN QUERY PLAN` strictly on query timeout so callers can
+/// inspect physical plan costs (such as full table scans or materialized CTEs)
+/// without adding any overhead to normal queries.
+fn explain_query_plan_for_timeout(
+    store: &Store,
+    sql: &str,
+    params: &BTreeMap<String, SqlParamValue>,
+) -> Option<String> {
+    let connection = store.connection();
+    let explain_sql = format!("EXPLAIN QUERY PLAN {sql}");
+    let executing = Arc::new(AtomicBool::new(false));
+    let authorizer_executing = Arc::clone(&executing);
+    let started = Instant::now();
+
+    if connection
+        .progress_handler(1_000, Some(move || started.elapsed() >= EXPLAIN_TIMEOUT))
+        .is_err()
+    {
+        return None;
+    }
+    if connection
+        .authorizer(Some(move |context: AuthContext<'_>| {
+            authorize_read_only_query(context, authorizer_executing.load(Ordering::Relaxed))
+        }))
+        .is_err()
+    {
+        let _ = connection.progress_handler(0, None::<fn() -> bool>);
+        return None;
+    }
+
+    let plan = (|| -> Result<Option<String>> {
+        let mut statement = connection.prepare(&explain_sql)?;
+        if !statement.readonly() {
+            return Ok(None);
+        }
+        bind_named_parameters(&mut statement, params)?;
+        executing.store(true, Ordering::Relaxed);
+        let mut rows = statement.raw_query();
+        let mut depths: BTreeMap<i64, usize> = BTreeMap::new();
+        let mut lines = Vec::new();
+        let mut truncated = false;
+        while let Some(row) = rows.next()? {
+            if lines.len() >= MAX_EXPLAIN_PLAN_LINES {
+                truncated = true;
+                break;
+            }
+            let id: i64 = row.get(0)?;
+            let parent: i64 = row.get(1)?;
+            let detail: String = row.get(3)?;
+            let depth = if parent == 0 {
+                0
+            } else {
+                depths
+                    .get(&parent)
+                    .map_or(1, |parent_depth| parent_depth.saturating_add(1))
+                    .min(MAX_EXPLAIN_INDENT_DEPTH)
+            };
+            depths.insert(id, depth);
+            let (compact_detail, clipped) = truncate_utf8(&detail, MAX_EXPLAIN_DETAIL_BYTES);
+            let indent = "  ".repeat(depth + 1);
+            if clipped {
+                lines.push(format!("{indent}{compact_detail}..."));
+            } else {
+                lines.push(format!("{indent}{compact_detail}"));
+            }
+        }
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        if truncated {
+            lines.push(format!(
+                "  ... (query plan truncated at {MAX_EXPLAIN_PLAN_LINES} lines)"
+            ));
+        }
+        Ok(Some(lines.join("\n")))
+    })();
+
+    executing.store(false, Ordering::Relaxed);
+    let _ = connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    let _ = connection.progress_handler(0, None::<fn() -> bool>);
+    plan.ok().flatten()
 }
 
 fn is_query_interrupted(error: &anyhow::Error) -> bool {
@@ -1019,7 +1123,83 @@ mod tests {
         .expect_err("interrupt long query");
         let message = format!("{timeout:#}");
         assert!(message.contains("0-second timeout"), "{message}");
+        assert!(message.contains("runtime"), "{message}");
+        assert!(message.contains("session_id"), "{message}");
+        assert!(message.contains("semantic.role"), "{message}");
+        assert!(message.contains("occurred_at"), "{message}");
         assert!(message.contains("COUNT or GROUP BY"), "{message}");
+        assert!(!message.contains("project"), "{message}");
+        assert!(!message.contains("actor"), "{message}");
+        assert!(message.contains("EXPLAIN QUERY PLAN:"), "{message}");
+        assert!(message.contains("SCAN"), "{message}");
+    }
+
+    #[test]
+    fn timeout_diagnostic_appends_physical_explain_plan_for_table_and_cte_queries() {
+        let directory = tempdir().expect("temp directory");
+        let database = directory.path().join("index.sqlite");
+        let store = Store::open(&database).expect("open store");
+        insert_search_fixture(&store);
+
+        let mut params = std::collections::BTreeMap::new();
+        params.insert(
+            "role".to_owned(),
+            super::SqlParamValue::Text("human.request".to_owned()),
+        );
+        let timeout = super::query_sql_with_params(
+            &store,
+            "WITH RECURSIVE
+                 spin(n) AS (
+                     VALUES(1)
+                     UNION ALL
+                     SELECT n + 1 FROM spin WHERE n < 1000000
+                 ),
+                 recent AS MATERIALIZED (
+                     SELECT item_id, semantic FROM items
+                 )
+             SELECT COUNT(*) AS n
+               FROM recent r1
+               JOIN spin s
+              WHERE json_extract(r1.semantic, '$.role') = :role",
+            &params,
+            QueryBudget {
+                timeout: Duration::ZERO,
+                ..TEST_BUDGET
+            },
+        )
+        .expect_err("interrupt materialized CTE query");
+        let message = format!("{timeout:#}");
+        assert!(message.contains("EXPLAIN QUERY PLAN:"), "{message}");
+        assert!(message.contains("MATERIALIZE recent"), "{message}");
+        assert!(message.contains("SCAN i"), "{message}");
+        assert!(!message.contains("project"), "{message}");
+        assert!(!message.contains("actor"), "{message}");
+    }
+
+    #[test]
+    fn exposes_regex_functions_on_read_write_and_read_only_connections() {
+        let directory = tempdir().expect("temp directory");
+        let database = directory.path().join("index.sqlite");
+        let store = Store::open(&database).expect("open store");
+        insert_search_fixture(&store);
+        drop(store);
+
+        let reader = Store::open_read_only(&database).expect("open read-only store");
+        let report = query_sql(
+            &reader,
+            "SELECT i.item_id,
+                    regexp_extract(b.text, '([A-Z][a-z]+)([A-Z][a-z]+)', 2) AS second_word,
+                    regexp_extract_all(b.text, '[A-Z][a-z]+') AS title_words
+               FROM items i
+               JOIN blobs b ON b.blob_id = json_extract(i.semantic, '$.value.text.blob_id')
+              WHERE b.text REGEXP 'Agent[A-Z][a-z]+'",
+            TEST_BUDGET,
+        )
+        .expect("query regex functions read-only");
+        assert_eq!(report.returned, 1);
+        assert_eq!(report.rows[0]["item_id"], 1);
+        assert_eq!(report.rows[0]["second_word"], "Friendly");
+        assert_eq!(report.rows[0]["title_words"], r#"["Agent","Friendly"]"#);
     }
 
     #[test]

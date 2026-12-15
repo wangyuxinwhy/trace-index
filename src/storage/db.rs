@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use super::blob::decode_blob_text;
 use super::public_schema::{recreate_public_views, validate_public_relations};
+use super::regex::register_regex_functions;
 use super::schema::{
     CREATE_SCHEMA, CREATE_SECONDARY_INDEXES, DROP_SECONDARY_INDEXES, SECONDARY_INDEX_NAMES,
     STORAGE_FORMAT, secondary_index_needs_upgrade,
@@ -723,7 +724,8 @@ pub(super) fn register_query_functions(connection: &Connection, storage_format: 
             }
         })
         .context("failed to register blob_text SQL function")?;
-    register_search_snippet_functions(connection, flags)
+    register_search_snippet_functions(connection, flags)?;
+    register_regex_functions(connection, flags)
 }
 
 fn register_search_snippet_functions(connection: &Connection, flags: FunctionFlags) -> Result<()> {
