@@ -167,6 +167,17 @@ Use SQLite JSON functions for direct projection. For example, `json_each(source_
 
 `blobs` and `item_search` are public because they provide access capabilities that the five domain relations do not provide cheaply: demand-driven large-text reads and indexed candidate retrieval. Search results still take their meaning and provenance from `items` and `records`.
 
+## SQL helper functions
+
+Read-only query connections expose deterministic SQLite scalar helpers alongside SQLite's built-in JSON functions:
+
+- `search_query(query)`: builds a validated FTS5 query operand for `item_search` (Format 5+).
+- `regexp(pattern, text)` (and SQLite's `text REGEXP pattern` operator, which invokes `regexp(pattern, text)`): linear-time regular expression match returning `1`, `0`, or `NULL` if either argument is `NULL`.
+- `regexp_extract(text, pattern[, group])`: returns the first match (capture group `0` by default, or the specified 0-based capture group) as `TEXT`, or `NULL` on no match or `NULL` input.
+- `regexp_extract_all(text, pattern[, group])`: returns a JSON array (`TEXT`, `'[]'` on no match, `NULL` on `NULL` input) of all non-overlapping matches for direct composition with `json_each(...)`.
+
+Invalid regex syntax or an out-of-range capture group raises a SQL error. Regular expression matching is linear-time without backtracking; narrow rows with indexed predicates before scanning large `blobs.text` values.
+
 ## Public contract and private storage
 
 SQLite tables such as `domain_items`, `content_blobs`, `item_records`, or `session_parents` are storage choices. They may deduplicate bounded Semantic text, normalize arrays and sparse attributes, or maintain checkpoints and write-time state, but their private names and shapes are not stable query interfaces. Public `items.semantic` preserves the declared BlobRef, while the public `blobs` access relation owns text lookup. The existence of that access relation does not make Blob a domain entity.

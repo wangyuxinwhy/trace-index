@@ -62,5 +62,10 @@
     "capability_id": "root-converters",
     "audience": "on_request",
     "summary": "Configure opt-in external [[roots]] converters to materialize non-standard local files into trace-index/v1 canonical JSONL during sync and watch."
+  },
+  {
+    "capability_id": "tool-usage",
+    "audience": "all",
+    "summary": "Aggregate tool invocations and failure counts across runtimes, call roles, and tool names."
   }
 ]

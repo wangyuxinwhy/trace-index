@@ -360,4 +360,174 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn output_contract_documents_every_status_report_field() {
+        use crate::indexing::watch::WatchStatus;
+        use crate::interface::output::{ObservedRole, StatusReport};
+        use crate::interface::update::UpdateNotice;
+        use crate::storage::db::IndexingPolicy;
+
+        let report = StatusReport {
+            database: "/tmp/index.sqlite".to_owned(),
+            storage_format: 5,
+            indexing_policy: Some(IndexingPolicy {
+                max_indexed_record_bytes: 16 * 1024 * 1024,
+                max_published_text_bytes: 64 * 1024,
+            }),
+            sources: 1,
+            source_bytes: 100,
+            indexed_bytes: 100,
+            incomplete_sources: 0,
+            stale_projection_sources: 1,
+            watch: WatchStatus {
+                active: false,
+                service_installed: false,
+                pid: None,
+                started_at_ms: None,
+                last_sync_at_ms: None,
+                synced_batches: None,
+                synced_files: None,
+                debounce_ms: None,
+                max_wait_ms: None,
+                reconcile_secs: None,
+                service_id: None,
+                service_path: None,
+                last_error: None,
+            },
+            update: Some(UpdateNotice {
+                current_version: "0.9.0".to_owned(),
+                latest_version: "0.10.0".to_owned(),
+                command: "trace-index update".to_owned(),
+            }),
+            observed_roles: vec![ObservedRole {
+                semantic_role: "human.request".to_owned(),
+                adapters: vec!["codex".to_owned()],
+                items: 1,
+                note: None,
+            }],
+        };
+
+        let value = serde_json::to_value(&report).expect("StatusReport serializes");
+        let keys = value.as_object().expect("StatusReport JSON object").keys();
+        let output_contract = read("docs/reference/output-contract.md");
+        let status_section = output_contract
+            .split("## Index status reports")
+            .nth(1)
+            .and_then(|rest| rest.split("\n## ").next())
+            .expect("docs/reference/output-contract.md missing `## Index status reports` section");
+
+        for key in keys {
+            let needle = format!("`{key}`");
+            assert!(
+                status_section.contains(&needle),
+                "docs/reference/output-contract.md `## Index status reports` does not document `StatusReport` field {needle}"
+            );
+        }
+    }
+
+    fn extract_fenced_sql_blocks(markdown: &str) -> Vec<(usize, String)> {
+        let mut blocks = Vec::new();
+        let mut in_sql = false;
+        let mut start_line = 0_usize;
+        let mut current = String::new();
+        for (idx, line) in markdown.lines().enumerate() {
+            let trimmed = line.trim();
+            if !in_sql {
+                if trimmed == "```sql" {
+                    in_sql = true;
+                    start_line = idx + 1;
+                    current.clear();
+                }
+            } else if trimmed == "```" {
+                blocks.push((start_line, std::mem::take(&mut current)));
+                in_sql = false;
+            } else {
+                current.push_str(line);
+                current.push('\n');
+            }
+        }
+        assert!(
+            !in_sql,
+            "unterminated ```sql fence starting at line {start_line}"
+        );
+        blocks
+    }
+
+    fn uses_regex_udf(sql: &str) -> bool {
+        sql.contains(" REGEXP ")
+            || sql.contains("regexp(")
+            || sql.contains("regexp_extract(")
+            || sql.contains("regexp_extract_all(")
+    }
+
+    #[test]
+    fn query_evidence_doc_sql_examples_prepare_and_avoid_tool_join_materialization() {
+        let markdown = read("docs/how-to/query-evidence.md");
+        let blocks = extract_fenced_sql_blocks(&markdown);
+        assert!(
+            blocks.len() >= 10,
+            "expected at least 10 ```sql blocks in docs/how-to/query-evidence.md, found {}",
+            blocks.len()
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::storage::db::Store::open(&dir.path().join("doc-sql-check.sqlite"))
+            .expect("open format 5 store");
+        let conn = store.connection();
+        let has_regex_udfs = conn.prepare("SELECT regexp_extract_all('a', 'a')").is_ok();
+
+        let mut prepared_blocks = 0_usize;
+        let mut tool_join_blocks = 0_usize;
+
+        for (start_line, sql) in &blocks {
+            let trimmed = sql.trim();
+            let upper_start = trimmed.to_ascii_uppercase();
+            assert!(
+                upper_start.starts_with("SELECT") || upper_start.starts_with("WITH"),
+                "docs/how-to/query-evidence.md:{start_line} ```sql block must be a complete SELECT/WITH query:\n{trimmed}"
+            );
+
+            if uses_regex_udf(trimmed) && !has_regex_udfs {
+                continue;
+            }
+
+            conn.prepare(trimmed).unwrap_or_else(|error| {
+                panic!(
+                    "docs/how-to/query-evidence.md:{start_line} failed to prepare against Format 5 schema: {error}\n{trimmed}"
+                )
+            });
+            prepared_blocks += 1;
+
+            let explain_sql = format!("EXPLAIN QUERY PLAN {trimmed}");
+            let mut stmt = conn.prepare(&explain_sql).unwrap_or_else(|error| {
+                panic!(
+                    "docs/how-to/query-evidence.md:{start_line} EXPLAIN QUERY PLAN failed: {error}\n{trimmed}"
+                )
+            });
+            let plan = stmt
+                .query_map([], |row| row.get::<_, String>(3))
+                .expect("execute EXPLAIN QUERY PLAN")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("read EXPLAIN QUERY PLAN rows")
+                .join("\n");
+
+            if trimmed.contains("call_item_id") && trimmed.contains("LEFT JOIN") {
+                tool_join_blocks += 1;
+                assert!(
+                    !plan.contains("MATERIALIZE"),
+                    "docs/how-to/query-evidence.md:{start_line} tool-call/output join must not MATERIALIZE in EXPLAIN QUERY PLAN:\n{plan}\nSQL:\n{trimmed}"
+                );
+            }
+        }
+
+        assert!(
+            prepared_blocks >= 10,
+            "expected at least 10 prepared SQL blocks, got {prepared_blocks}"
+        );
+        assert!(
+            tool_join_blocks >= 2,
+            "expected at least 2 tool-call/output LEFT JOIN SQL blocks, got {tool_join_blocks}"
+        );
+    }
 }

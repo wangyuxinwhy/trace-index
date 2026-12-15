@@ -46,6 +46,7 @@ Key built-in template defaults:
 - `session-loops` maps a session's loops in canonical order with UTC start timestamp, item/tool/failure counts, outcome, model, and bounded `human.request` / `agent.final_answer` previews before expanding full transcripts (omits session-level items without a `loop_id`).
 - `session-transcript` defaults to the conversation spine (excluding `runtime.*`, `agent.reasoning`, tools, and provenance columns unless enabled via `include_runtime`, `include_reasoning`, `include_tools`, `include_provenance`, or explicit `roles`) and supports `since` / `until` time-window filtering.
 - `read-items` reads bounded or offset-paged verbatim text (`offset`, `max_chars`) and full metadata (`full_bytes`, `published_bytes`, `text_chars`, `returned_chars`) for specific verified `item_ids` without dumping surrounding transcript ranges.
+- `tool-usage` aggregates `agent.tool_call` and `agent.tool_call.shell` invocations by `(runtime, call_role, tool_name)` with call counts, session counts, optional `failed_calls` (`include_failures`, default `true`), and latest UTC activity.
 - `search-items`, `search-tool-outputs`, `session-transcript`, `item-context`, and `read-items` accept `-p include_provenance=true` when physical `record_ids` (and session/directory metadata on `session-transcript`, `item-context`, and `read-items`) are needed. When `-p session` is passed to `search-items` or `search-tool-outputs`, repeated `runtime`/`native_id` columns are omitted because the target session is already fixed.
 
 ## Run custom parameterized SQL
@@ -255,33 +256,29 @@ Keep the instant in machine-facing output and convert only when a person reads t
 
 There is no derived tool-call View. Calls and outputs remain separate Items so the timeline stays truthful. A Tool Output points back to its call through `semantic.value.call_item_id` when the Runtime supplied enough evidence to resolve it.
 
+Tool names and shell classification differ across Runtimes, and a Runtime's tools can span both `agent.tool_call` and `agent.tool_call.shell`. Before filtering by a specific `tool_name`, inspect the actual `(runtime, call_role, tool_name)` distribution across both roles—for example with `trace-index query template run tool-usage --format tsv`.
+
+Join tool calls directly to `tool.output` Items so SQLite probes the `call_item_id` expression index:
+
 ```sql
-WITH calls AS (
-  SELECT item_id,
-         json_extract(semantic, '$.value.tool_name') AS tool_name
-  FROM items
-  WHERE json_extract(semantic, '$.role')
-        IN ('agent.tool_call', 'agent.tool_call.shell')
-), outputs AS (
-  SELECT item_id,
-         json_extract(semantic, '$.value.call_item_id') AS call_item_id,
-         json_extract(semantic, '$.value.failed') AS failed,
-         json_extract(semantic, '$.value.duration_ms') AS duration_ms
-  FROM items
-  WHERE json_extract(semantic, '$.role') = 'tool.output'
-)
-SELECT c.tool_name,
+SELECT json_extract(c.semantic, '$.value.tool_name') AS tool_name,
        COUNT(DISTINCT c.item_id) AS calls,
        COUNT(o.item_id) AS outputs,
-       SUM(o.failed IS NOT NULL) AS outcomes_reported,
-       SUM(o.failed = 1) AS reported_failures,
-       ROUND(AVG(o.duration_ms), 1) AS average_duration_ms
-FROM calls c
-LEFT JOIN outputs o ON o.call_item_id = c.item_id
-GROUP BY c.tool_name
+       SUM(json_extract(o.semantic, '$.value.failed') IS NOT NULL) AS outcomes_reported,
+       SUM(json_extract(o.semantic, '$.value.failed') = 1) AS reported_failures,
+       ROUND(AVG(json_extract(o.semantic, '$.value.duration_ms')), 1) AS average_duration_ms
+FROM items AS c
+LEFT JOIN items AS o
+  ON json_extract(o.semantic, '$.role') = 'tool.output'
+ AND json_extract(o.semantic, '$.value.call_item_id') = +c.item_id
+WHERE json_extract(c.semantic, '$.role')
+      IN ('agent.tool_call', 'agent.tool_call.shell')
+GROUP BY json_extract(c.semantic, '$.value.tool_name')
 ORDER BY calls DESC
 LIMIT 20;
 ```
+
+Avoid wrapping a large right-hand table such as `items` in a CTE before a `LEFT JOIN`: SQLite may materialize the entire CTE instead of probing an expression index on the underlying table. Use a direct `LEFT JOIN items` with unary `+` on the left-hand `item_id`, and check `EXPLAIN QUERY PLAN` when writing custom joins over large corpora.
 
 NULL is an absent Runtime fact, not zero. Report outcome coverage before interpreting failure rates. A call with no linked output may still have happened; the trace may simply lack a resolvable result.
 
@@ -311,7 +308,8 @@ SELECT call.item_id AS call_item_id,
        json_extract(output.semantic, '$.value.exit_code') AS exit_code
 FROM items AS call
 LEFT JOIN items AS output
-  ON json_extract(output.semantic, '$.value.call_item_id') = +call.item_id
+  ON json_extract(output.semantic, '$.role') = 'tool.output'
+ AND json_extract(output.semantic, '$.value.call_item_id') = +call.item_id
 WHERE json_extract(call.semantic, '$.role') = 'agent.tool_call.shell'
 ORDER BY call.occurred_at DESC
 LIMIT 50;
@@ -346,6 +344,46 @@ SELECT item_id,
        ) AS first_program
 FROM items
 WHERE json_extract(semantic, '$.role') = 'agent.tool_call.shell'
+LIMIT 20;
+```
+
+## Match and extract patterns with regular expressions
+
+Read-only SQL connections register linear-time regular expression helpers (`regexp`, `regexp_extract`, and `regexp_extract_all`) backed by Rust's `regex` engine (no catastrophic backtracking). Narrow candidates first using indexed filters such as `runtime`, `session_id`, `semantic.role`, `occurred_at`, or `item_search`, then apply regex matching or extraction to the scoped text:
+
+- `text REGEXP pattern` (or `regexp(pattern, text)` — note that SQLite's infix operator passes `pattern` first to `regexp`) returns `1` on match, `0` otherwise, or `NULL` when either operand is `NULL`.
+- `regexp_extract(text, pattern[, group])` returns the first match (group `0` by default, or the specified capture group) as text, or `NULL` when unmatched or given `NULL`.
+- `regexp_extract_all(text, pattern[, group])` returns a JSON array of all non-overlapping matches (`'[]'` on no match, `NULL` on `NULL` input) so you can unnest and aggregate extracted tokens directly with `json_each(...)`.
+
+For example, filter scoped tool outputs by pattern and extract the first matching token:
+
+```sql
+SELECT i.item_id,
+       regexp_extract(b.text, 'error\[([A-Z0-9]+)\]', 1) AS error_code
+FROM items AS i
+JOIN blobs AS b
+  ON b.blob_id = json_extract(i.semantic, '$.value.text.blob_id')
+WHERE i.session_id = 1
+  AND json_extract(i.semantic, '$.role') = 'tool.output'
+  AND b.text REGEXP 'error\[[A-Z0-9]+\]'
+ORDER BY i.occurred_at DESC
+LIMIT 50;
+```
+
+To count every repeated pattern occurrence across a scoped set of Items, compose `regexp_extract_all` with `json_each`:
+
+```sql
+SELECT m.value AS matched_token,
+       COUNT(*) AS occurrences,
+       COUNT(DISTINCT i.item_id) AS items
+FROM items AS i
+JOIN blobs AS b
+  ON b.blob_id = json_extract(i.semantic, '$.value.text.blob_id')
+JOIN json_each(regexp_extract_all(b.text, 'error\[([A-Z0-9]+)\]', 1)) AS m
+WHERE i.session_id = 1
+  AND json_extract(i.semantic, '$.role') = 'tool.output'
+GROUP BY m.value
+ORDER BY occurrences DESC
 LIMIT 20;
 ```
 

@@ -44,6 +44,22 @@ Large Record values and inline media appear as structured references. An Asset r
 
 `record verify <ID>` reports `verified`, `source_missing`, `source_short`, or `hash_mismatch` in its result; passing multiple IDs or `--all` returns a batch summary (`total`, `verified`, `failed`, `results`) sharing the same verifier. A verification finding is returned as data: a missing or changed Source does not erase already indexed facts. Read or decompression failures are command errors. Export and Asset access still require the underlying Record bytes to be present and match their indexed fingerprint.
 
+## Index status reports
+
+`trace-index index status` opens the selected database read-only and returns a compact JSON object under `data` with the following top-level fields:
+
+- `database`: display path of the inspected SQLite index.
+- `storage_format`: integer Storage Format version of the database.
+- `indexing_policy` (optional): database-wide `max_indexed_record_bytes` and `max_published_text_bytes` policy once established; omitted on an uninitialized database.
+- `sources`: total number of indexed Sources.
+- `source_bytes`: sum of on-disk Source sizes in bytes.
+- `indexed_bytes`: sum of decoded JSONL bytes indexed across Sources.
+- `incomplete_sources`: number of indexed Sources whose recorded synchronization status is not `complete` (for example, trailing partial lines).
+- `stale_projection_sources` (optional): count of indexed Sources whose stored `projection_revision` differs from the current binary's Adapter revision; omitted when zero. Running ordinary `trace-index index sync` automatically re-projects stale Sources without requiring `--rebuild`.
+- `watch`: live `index watch` lock state and user-level OS service installation status for this database.
+- `update` (optional): compact cached release-update notice when a newer version is known and passive checks are enabled; omitted otherwise.
+- `observed_roles` (optional): per-`semantic_role` item counts and producing Adapters observed in the corpus; omitted when the index has no Items.
+
 ## Synchronization reports
 
 `index sync` reports the database-wide `indexing_policy` used to publish facts and physical and domain writes under `metrics.writes`: `records`, `sessions`, `loops`, and `items`. `index status` returns the stored policy when one has been established. A changed Source can cause its domain projection to be replaced in full even when only a small physical suffix was appended, so domain write counts need not match `indexed_records`.
