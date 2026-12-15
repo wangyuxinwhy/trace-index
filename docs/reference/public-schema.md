@@ -172,7 +172,7 @@ Use SQLite JSON functions for direct projection. For example, `json_each(source_
 Read-only query connections expose deterministic SQLite scalar helpers alongside SQLite's built-in JSON functions:
 
 - `search_query(query)`: builds a validated FTS5 query operand for `item_search` (Format 5+).
-- `regexp(pattern, text)` (and SQLite's `text REGEXP pattern` operator, which invokes `regexp(pattern, text)`): linear-time regular expression match returning `1`, `0`, or `NULL` if either argument is `NULL`.
+- `text REGEXP pattern` (implemented via SQLite's `regexp(pattern, text)` function): linear-time regular expression match returning `1`, `0`, or `NULL` if either operand is `NULL`. Prefer the infix `text REGEXP pattern` operator so operand order stays consistent with `regexp_extract`.
 - `regexp_extract(text, pattern[, group])`: returns the first match (capture group `0` by default, or the specified 0-based capture group) as `TEXT`, or `NULL` on no match or `NULL` input.
 - `regexp_extract_all(text, pattern[, group])`: returns a JSON array (`TEXT`, `'[]'` on no match, `NULL` on `NULL` input) of all non-overlapping matches for direct composition with `json_each(...)`.
 

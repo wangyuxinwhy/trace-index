@@ -46,7 +46,7 @@ Key built-in template defaults:
 - `session-loops` maps a session's loops in canonical order with UTC start timestamp, item/tool/failure counts, outcome, model, and bounded `human.request` / `agent.final_answer` previews before expanding full transcripts (omits session-level items without a `loop_id`).
 - `session-transcript` defaults to the conversation spine (excluding `runtime.*`, `agent.reasoning`, tools, and provenance columns unless enabled via `include_runtime`, `include_reasoning`, `include_tools`, `include_provenance`, or explicit `roles`) and supports `since` / `until` time-window filtering.
 - `read-items` reads bounded or offset-paged verbatim text (`offset`, `max_chars`) and full metadata (`full_bytes`, `published_bytes`, `text_chars`, `returned_chars`) for specific verified `item_ids` without dumping surrounding transcript ranges.
-- `tool-usage` aggregates `agent.tool_call` and `agent.tool_call.shell` invocations by `(runtime, call_role, tool_name)` with call counts, session counts, optional `failed_calls` (`include_failures`, default `true`), and latest UTC activity.
+- `tool-usage` aggregates `agent.tool_call` and `agent.tool_call.shell` invocations by `(runtime, call_role, tool_name)` with call counts, session counts, optional `calls_with_output`, `outcomes_reported`, and `failed_calls` (`include_failures`, default `true`), and latest UTC activity.
 - `search-items`, `search-tool-outputs`, `session-transcript`, `item-context`, and `read-items` accept `-p include_provenance=true` when physical `record_ids` (and session/directory metadata on `session-transcript`, `item-context`, and `read-items`) are needed. When `-p session` is passed to `search-items` or `search-tool-outputs`, repeated `runtime`/`native_id` columns are omitted because the target session is already fixed.
 
 ## Run custom parameterized SQL
@@ -280,6 +280,8 @@ LIMIT 20;
 
 Avoid wrapping a large right-hand table such as `items` in a CTE before a `LEFT JOIN`: SQLite may materialize the entire CTE instead of probing an expression index on the underlying table. Use a direct `LEFT JOIN items` with unary `+` on the left-hand `item_id`, and check `EXPLAIN QUERY PLAN` when writing custom joins over large corpora.
 
+Expression indexes in SQLite match exact canonical JSON path spelling: write `json_extract(semantic, '$.role')`, `json_extract(semantic, '$.value.tool_name')`, and `json_extract(semantic, '$.value.call_item_id')` rather than `semantic->>'$.role'` or quoted keys such as `'$.\"role\"'`, which bypass expression indexes and fall back to scanning `items`. Similarly, omitting unary `+` on `= +c.item_id` changes comparison affinity and prevents SQLite from seeking `call_item_id`.
+
 NULL is an absent Runtime fact, not zero. Report outcome coverage before interpreting failure rates. A call with no linked output may still have happened; the trace may simply lack a resolvable result.
 
 No additional View is needed to find calls that took more than one minute:
@@ -349,17 +351,17 @@ LIMIT 20;
 
 ## Match and extract patterns with regular expressions
 
-Read-only SQL connections register linear-time regular expression helpers (`regexp`, `regexp_extract`, and `regexp_extract_all`) backed by Rust's `regex` engine (no catastrophic backtracking). Narrow candidates first using indexed filters such as `runtime`, `session_id`, `semantic.role`, `occurred_at`, or `item_search`, then apply regex matching or extraction to the scoped text:
+Read-only SQL connections register linear-time regular expression helpers (`REGEXP`, `regexp_extract`, and `regexp_extract_all`) backed by Rust's `regex` engine (no catastrophic backtracking). Narrow candidates first using indexed filters such as `runtime`, `session_id`, `semantic.role`, `occurred_at`, or `item_search`, then apply regex matching or extraction to the scoped text:
 
-- `text REGEXP pattern` (or `regexp(pattern, text)` — note that SQLite's infix operator passes `pattern` first to `regexp`) returns `1` on match, `0` otherwise, or `NULL` when either operand is `NULL`.
+- `text REGEXP pattern` returns `1` on match, `0` otherwise, or `NULL` when either operand is `NULL`.
 - `regexp_extract(text, pattern[, group])` returns the first match (group `0` by default, or the specified capture group) as text, or `NULL` when unmatched or given `NULL`.
 - `regexp_extract_all(text, pattern[, group])` returns a JSON array of all non-overlapping matches (`'[]'` on no match, `NULL` on `NULL` input) so you can unnest and aggregate extracted tokens directly with `json_each(...)`.
 
-For example, filter scoped tool outputs by pattern and extract the first matching token:
+For boolean filtering without extraction, use `text REGEXP pattern`:
 
 ```sql
 SELECT i.item_id,
-       regexp_extract(b.text, 'error\[([A-Z0-9]+)\]', 1) AS error_code
+       i.occurred_at
 FROM items AS i
 JOIN blobs AS b
   ON b.blob_id = json_extract(i.semantic, '$.value.text.blob_id')
@@ -367,6 +369,26 @@ WHERE i.session_id = 1
   AND json_extract(i.semantic, '$.role') = 'tool.output'
   AND b.text REGEXP 'error\[[A-Z0-9]+\]'
 ORDER BY i.occurred_at DESC
+LIMIT 50;
+```
+
+When extracting a match, filter on `regexp_extract(...) IS NOT NULL` in a single pass rather than combining `REGEXP` and `regexp_extract` on the same column, so SQLite reads and decompresses each `blobs.text` value only once:
+
+```sql
+SELECT item_id,
+       error_code
+FROM (
+  SELECT i.item_id,
+         i.occurred_at,
+         regexp_extract(b.text, 'error\[([A-Z0-9]+)\]', 1) AS error_code
+  FROM items AS i
+  JOIN blobs AS b
+    ON b.blob_id = json_extract(i.semantic, '$.value.text.blob_id')
+  WHERE i.session_id = 1
+    AND json_extract(i.semantic, '$.role') = 'tool.output'
+)
+WHERE error_code IS NOT NULL
+ORDER BY occurred_at DESC
 LIMIT 50;
 ```
 

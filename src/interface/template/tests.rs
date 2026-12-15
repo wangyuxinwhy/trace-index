@@ -1271,9 +1271,13 @@ fn tool_usage_aggregates_multi_runtime_calls_failures_filters_and_uses_indexes()
                  json('{"role":"agent.tool_call.shell","value":{"tool_name":"exec_command","shell_fragments":[{"completeness":"complete","text":{"value":"git status"},"statements":[{"invocations":[{"program":"git"}]}]}]},"evidence_strength":"structural"}')),
                 (7, 3, 3, 4, 1, 1763700002000,
                  json('{"role":"tool.output","value":{"call_item_id":6,"exit_code":0,"failed":false},"evidence_strength":"structural"}')),
-                -- codex session 3: non-shell tool call without linked output
+                -- codex session 3: non-shell tool call without linked output, plus one with output lacking outcome fields
                 (8, 3, 3, 4, 2, 1763700003000,
                  json('{"role":"agent.tool_call","value":{"tool_name":"read_file","arguments":"{\"path\":\"src/lib.rs\"}"},"evidence_strength":"structural"}')),
+                (15, 3, 3, 4, 3, 1763700004000,
+                 json('{"role":"agent.tool_call","value":{"tool_name":"read_file","arguments":"{\"path\":\"src/main.rs\"}"},"evidence_strength":"structural"}')),
+                (16, 3, 3, 4, 4, 1763700005000,
+                 json('{"role":"tool.output","value":{"call_item_id":15,"duration_ms":12},"evidence_strength":"structural"}')),
                 -- claude session 2: non-shell Read calls (2 calls, 1 failed via failed=true)
                 (9, 2, 2, 3, 0, 1763600001000,
                  json('{"role":"agent.tool_call","value":{"tool_name":"Read","arguments":"{\"file_path\":\"a.rs\"}"},"evidence_strength":"structural"}')),
@@ -1289,7 +1293,7 @@ fn tool_usage_aggregates_multi_runtime_calls_failures_filters_and_uses_indexes()
                 (14, 2, 2, 3, 5, 1763600006000,
                  json('{"role":"tool.output","value":{"call_item_id":13,"exit_code":1},"evidence_strength":"structural"}'));
             INSERT INTO item_records(item_id, record_id)
-            VALUES (6, 10), (7, 11), (8, 10), (9, 7), (10, 8), (11, 7), (12, 8), (13, 7), (14, 8);
+            VALUES (6, 10), (7, 11), (8, 10), (9, 7), (10, 8), (11, 7), (12, 8), (13, 7), (14, 8), (15, 10), (16, 11);
             "#,
         )
         .expect("seed multi-runtime tool-usage fixture");
@@ -1307,17 +1311,21 @@ fn tool_usage_aggregates_multi_runtime_calls_failures_filters_and_uses_indexes()
             "tool_name",
             "calls",
             "sessions",
+            "calls_with_output",
+            "outcomes_reported",
             "failed_calls",
             "last_occurred_utc",
         ]
     );
     assert_eq!(all.query.returned, 4);
-    // Tie at 2 calls: claude/Read sorts before codex/exec_command by runtime ASC.
+    // Tie at 2 calls: claude/Read, then codex/exec_command, then codex/read_file (runtime ASC, tool_name ASC).
     assert_eq!(all.query.rows[0]["runtime"], "claude");
     assert_eq!(all.query.rows[0]["call_role"], "agent.tool_call");
     assert_eq!(all.query.rows[0]["tool_name"], "Read");
     assert_eq!(all.query.rows[0]["calls"], 2);
     assert_eq!(all.query.rows[0]["sessions"], 1);
+    assert_eq!(all.query.rows[0]["calls_with_output"], 2);
+    assert_eq!(all.query.rows[0]["outcomes_reported"], 2);
     assert_eq!(all.query.rows[0]["failed_calls"], 1);
     assert!(
         all.query.rows[0]["last_occurred_utc"]
@@ -1331,26 +1339,34 @@ fn tool_usage_aggregates_multi_runtime_calls_failures_filters_and_uses_indexes()
     assert_eq!(all.query.rows[1]["tool_name"], "exec_command");
     assert_eq!(all.query.rows[1]["calls"], 2);
     assert_eq!(all.query.rows[1]["sessions"], 2);
+    assert_eq!(all.query.rows[1]["calls_with_output"], 2);
+    assert_eq!(all.query.rows[1]["outcomes_reported"], 2);
     assert_eq!(all.query.rows[1]["failed_calls"], 1);
 
-    // Tie at 1 call: claude/Bash before codex/read_file.
-    assert_eq!(all.query.rows[2]["runtime"], "claude");
-    assert_eq!(all.query.rows[2]["call_role"], "agent.tool_call.shell");
-    assert_eq!(all.query.rows[2]["tool_name"], "Bash");
-    assert_eq!(all.query.rows[2]["calls"], 1);
-    assert_eq!(all.query.rows[2]["failed_calls"], 1);
+    // codex/read_file: 2 calls, 1 linked output (item 16), 0 reported outcomes (no failed/exit_code), 0 failed.
+    assert_eq!(all.query.rows[2]["runtime"], "codex");
+    assert_eq!(all.query.rows[2]["call_role"], "agent.tool_call");
+    assert_eq!(all.query.rows[2]["tool_name"], "read_file");
+    assert_eq!(all.query.rows[2]["calls"], 2);
+    assert_eq!(all.query.rows[2]["calls_with_output"], 1);
+    assert_eq!(all.query.rows[2]["outcomes_reported"], 0);
+    assert_eq!(all.query.rows[2]["failed_calls"], 0);
 
-    assert_eq!(all.query.rows[3]["runtime"], "codex");
-    assert_eq!(all.query.rows[3]["call_role"], "agent.tool_call");
-    assert_eq!(all.query.rows[3]["tool_name"], "read_file");
+    // claude/Bash: 1 call, 1 linked output, 1 reported outcome (exit_code=1), 1 failed.
+    assert_eq!(all.query.rows[3]["runtime"], "claude");
+    assert_eq!(all.query.rows[3]["call_role"], "agent.tool_call.shell");
+    assert_eq!(all.query.rows[3]["tool_name"], "Bash");
     assert_eq!(all.query.rows[3]["calls"], 1);
-    assert_eq!(all.query.rows[3]["failed_calls"], 0);
+    assert_eq!(all.query.rows[3]["calls_with_output"], 1);
+    assert_eq!(all.query.rows[3]["outcomes_reported"], 1);
+    assert_eq!(all.query.rows[3]["failed_calls"], 1);
 
-    // 2. `include_failures=false` omits `failed_calls` and avoids joining `tool.output`.
+    // 2. `include_failures=false` omits output/outcome/failure columns and avoids joining `tool.output`.
     let no_fail_render =
         render_template(tu, &store, &["include_failures=false".to_owned()]).expect("render fast");
     assert_eq!(no_fail_render.default_limit, 100);
-    assert!(!no_fail_render.sql.contains("call_item_id"));
+    assert!(!no_fail_render.sql.contains("LEFT JOIN"));
+    assert!(!no_fail_render.sql.contains("tool.output"));
     let no_fail = execute_template(
         tu,
         &store,
@@ -1359,7 +1375,12 @@ fn tool_usage_aggregates_multi_runtime_calls_failures_filters_and_uses_indexes()
         TEST_BUDGET,
     )
     .expect("execute without failures");
-    assert!(!no_fail.query.columns.iter().any(|c| c == "failed_calls"));
+    assert!(!no_fail.query.columns.iter().any(|c| {
+        matches!(
+            c.as_str(),
+            "calls_with_output" | "outcomes_reported" | "failed_calls"
+        )
+    }));
     assert_eq!(no_fail.query.returned, 4);
 
     // 3. Filters: runtime, session, since, until.
@@ -1404,7 +1425,8 @@ fn tool_usage_aggregates_multi_runtime_calls_failures_filters_and_uses_indexes()
     .expect("time window filter");
     assert_eq!(windowed.query.returned, 2);
 
-    // 4. `--render` + `EXPLAIN QUERY PLAN` verifies indexed `call_item_id` lookup and zero `MATERIALIZE`.
+    // 4. `--render` + `EXPLAIN QUERY PLAN` verifies pre-GROUP-BY `MATERIALIZE tool_rows`
+    // and indexed `items_call_item_id` lookup.
     for params in [
         vec![],
         vec!["runtime=codex".to_owned()],
@@ -1413,14 +1435,47 @@ fn tool_usage_aggregates_multi_runtime_calls_failures_filters_and_uses_indexes()
         let rendered = render_template(tu, &store, &params).expect("render tool-usage");
         let plan = explain_plan(&store, &rendered.sql, &rendered.params);
         assert!(
+            plan.contains("MATERIALIZE tool_rows"),
+            "tool-usage ({params:?}) should materialize narrow tool_rows before GROUP BY; plan:\n{plan}"
+        );
+        assert!(
             plan.contains("items_call_item_id"),
             "tool-usage ({params:?}) should probe items_call_item_id; plan:\n{plan}"
         );
-        assert!(
-            !plan.contains("MATERIALIZE"),
-            "tool-usage ({params:?}) must not materialize a CTE; plan:\n{plan}"
-        );
     }
+
+    // 5. Verify `min_format = 2` executes cleanly against a Format 2/3 read-only database.
+    let legacy_path = dir.path().join("legacy-v3.sqlite");
+    let legacy_store = Store::open(&legacy_path).expect("open legacy fixture");
+    seed_rich_fixture(&legacy_store);
+    legacy_store
+        .connection()
+        .execute_batch(
+            "DROP TABLE item_search;
+             CREATE VIRTUAL TABLE item_search USING fts5(
+                 text, content = '', tokenize = 'trigram', detail = 'none', contentless_delete = 1
+             );
+             DROP VIEW blobs;
+             CREATE VIEW blobs AS
+             SELECT b.id AS \"blob_id\",
+                    b.text AS \"text\",
+                    b.full_bytes AS \"full_bytes\",
+                    b.estimated_tokens AS \"estimated_tokens\"
+             FROM content_blobs b;
+             PRAGMA user_version = 3;",
+        )
+        .expect("downgrade to format 3");
+    drop(legacy_store);
+
+    let legacy_ro = Store::open_read_only(&legacy_path).expect("open format 3 read-only");
+    assert_eq!(legacy_ro.storage_format().expect("format"), 3);
+    let legacy_res = execute_template(tu, &legacy_ro, &[], None, TEST_BUDGET)
+        .expect("tool-usage on format 3 read-only");
+    assert_eq!(legacy_res.query.returned, 1);
+    assert_eq!(legacy_res.query.rows[0]["tool_name"], "exec_command");
+    assert_eq!(legacy_res.query.rows[0]["calls_with_output"], 1);
+    assert_eq!(legacy_res.query.rows[0]["outcomes_reported"], 1);
+    assert_eq!(legacy_res.query.rows[0]["failed_calls"], 1);
 }
 
 fn explain_plan(
